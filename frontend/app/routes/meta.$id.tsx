@@ -63,14 +63,7 @@ export function Loaded({ meta }: { meta: ExtractedMeta }) {
 
   return (
     <>
-      <PageHeader
-        routes={[
-          { href: '/meta', name: '番剧' },
-          { name: meta.title },
-        ]}
-      >
-        {!is_big && detail}
-      </PageHeader>
+      {!is_big && <PageHeader>{detail}</PageHeader>}
 
       <WidthLimit
         topPadding={is_big}

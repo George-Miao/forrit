@@ -26,7 +26,6 @@ export default function SubscriptionPage() {
     <>
       <SeasonHeader
         onChange={selectSeason}
-        routes={[{ href: '/meta', name: '番剧' }, { name: '订阅' }]}
         season={season}
         year={year}
       />

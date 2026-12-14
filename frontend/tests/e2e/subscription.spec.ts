@@ -52,7 +52,6 @@ test('pages subscriptions by season', async ({ page }) => {
   await expect(
     page.getByRole('heading', { exact: true, name: '订阅' }),
   ).toHaveCount(0)
-  await expect(page.getByText('订阅', { exact: true })).toBeVisible()
   const count = page.getByText('共有 1 个订阅')
   await expect(count).toBeVisible()
   await expect

@@ -78,13 +78,7 @@ function Loaded({ entry }: { entry: ExtractedEntry }) {
 
 function EntryHeader({ entry }: { entry: ExtractedEntry }) {
   return (
-    <PageHeader
-      routes={[
-        { href: '/meta', name: '番剧' },
-        { href: '/entry', name: '更新' },
-        { name: '资源详情' },
-      ]}
-    >
+    <PageHeader>
       <div
         className="flex w-full items-center justify-between gap-6 max-md:flex-col max-md:items-start"
         data-entry-title

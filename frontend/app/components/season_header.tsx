@@ -1,20 +1,20 @@
 import type { Season } from 'forrit-client'
-import PageHeader, { type PageRoute } from './page_header'
+import PageHeader from './page_header'
 import SeasonSelector, { getSeasonLabel } from './season_selector'
 
 export default function SeasonHeader({
+  label,
   onChange,
-  routes,
   season,
   year,
 }: {
+  label?: string
   onChange: (year: number, season: Season) => void
-  routes: PageRoute[]
   season: Season
   year: number
 }) {
   return (
-    <PageHeader routes={routes}>
+    <PageHeader label={label}>
       <div
         className="flex w-full flex-wrap items-end justify-between gap-6"
         data-season-header

@@ -12,7 +12,7 @@ export const meta: MetaFunction = () => [{ title: '更新 | Forrit' }]
 export default function Entry() {
   return (
     <>
-      <PageHeader routes={[{ href: '/meta', name: '番剧' }, { name: '更新' }]}>
+      <PageHeader>
         <h1 className="m-0 text-4xl font-600 text-[rgb(28_31_35/80%)]">
           更新
         </h1>

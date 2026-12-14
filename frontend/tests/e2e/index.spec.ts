@@ -66,6 +66,9 @@ test('shares season controls and page header height', async ({ page }) => {
 
   await page.goto('/meta')
   const homeHeader = page.locator('[data-page-header]')
+  await expect(homeHeader.getByRole('navigation', { name: '面包屑' })).toHaveText(
+    '番剧',
+  )
   const homeHeight = (await homeHeader.boundingBox())?.height
   await expect(page.locator('[data-season-year]')).toHaveText(
     `${now.getFullYear()}年`,
@@ -115,7 +118,7 @@ test('shares season controls and page header height', async ({ page }) => {
   await expect(
     page.getByRole('heading', { exact: true, name: '订阅' }),
   ).toHaveCount(0)
-  await expect(page.getByText('订阅', { exact: true })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: '面包屑' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '上一季度' })).toBeVisible()
   expect((await page.locator('[data-page-header]').boundingBox())?.height).toBe(
     homeHeight,
@@ -124,6 +127,8 @@ test('shares season controls and page header height', async ({ page }) => {
 
 test('uses the project logo to return home', async ({ page }) => {
   await page.goto('/entry')
+  await expect(page.getByRole('heading', { name: '更新', exact: true })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: '面包屑' })).toHaveCount(0)
 
   const homeLink = page.getByRole('link', { name: '返回首页' })
   await expect(homeLink).toBeVisible()
@@ -353,6 +358,7 @@ test('opens a detail subscription in the subscription page editor', async ({
 
   const trigger = page.getByRole('button', { name: '编辑订阅' })
   await expect(trigger).toContainText('已订阅')
+  await expect(page.getByRole('navigation', { name: '面包屑' })).toHaveCount(0)
   await trigger.click()
   await expect(page.getByRole('menuitem', { name: '编辑' })).toBeVisible()
   await expect(page.getByRole('dialog')).toHaveCount(0)

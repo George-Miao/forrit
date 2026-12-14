@@ -40,8 +40,8 @@ export default function MetaList() {
   return (
     <>
       <SeasonHeader
+        label="番剧"
         onChange={selectSeason}
-        routes={[{ name: '番剧' }]}
         season={season}
         year={year}
       />

@@ -10,7 +10,7 @@ export const meta: MetaFunction = () => [{ title: '下载 | Forrit' }]
 export default function Download() {
   return (
     <>
-      <PageHeader routes={[{ href: '/meta', name: '番剧' }, { name: '下载' }]}>
+      <PageHeader>
         <h1 className="m-0 text-4xl font-600 text-[rgb(28_31_35/80%)]">
           下载
         </h1>
