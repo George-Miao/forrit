@@ -110,7 +110,7 @@ The `frontend` package is a Remix + Vite app styled with Semi UI. It uses the Op
 - [x] (Server) Read torrent info for better resolution and file size
 - [ ] (Server) Transmission API
 - [ ] (Server) Notifier (w/ [pling](https://github.com/EdJoPaTo/pling))
-- [ ] (Server) Search
+- [x] (Server) Search
 - [ ] (Server) Events
 
 ## License
