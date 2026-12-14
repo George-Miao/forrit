@@ -1,6 +1,7 @@
 import { type ExtractedMeta, use_is_xs } from 'app/util'
 import type { CSSProperties } from 'react'
 import { useState } from 'react'
+import Resize from '../ui/resize'
 import Hint from '../ui/tooltip'
 import { getSeasonFromDate } from './season_selector'
 import SubscribeButton from './meta_card/subscription'
@@ -101,11 +102,13 @@ function MetaDetailText({
       </p>
       {overview ? (
         <div>
-          <p
-            className={`m-0 text-sm leading-6 text-muted ${expanded ? '' : 'line-clamp-4'}`}
-          >
-            {overview as string}
-          </p>
+          <Resize>
+            <p
+              className={`m-0 text-sm leading-6 text-muted ${expanded ? '' : 'line-clamp-4'}`}
+            >
+              {overview as string}
+            </p>
+          </Resize>
           <button
             className="ui-focus mt-1 cursor-pointer border-0 bg-transparent p-0 text-sm text-accent transition hover:underline active:opacity-60"
             onClick={() => setExpanded((value) => !value)}

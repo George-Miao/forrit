@@ -111,9 +111,29 @@ img {
 .ui-tab-indicator {
   width: var(--active-tab-width);
   transform: translateX(var(--active-tab-left));
-  transition:
-    transform 150ms,
-    width 150ms;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ui-tab-indicator {
+    transition:
+      transform 240ms ease-in-out,
+      width 240ms ease-in-out;
+  }
+
+  .ui-tab-panel {
+    transition: opacity 220ms ease-in-out;
+  }
+
+  .ui-tab-panel[data-starting-style],
+  .ui-tab-panel[data-ending-style] {
+    opacity: 0;
+  }
+
+  .ui-tab-panel[data-ending-style] {
+    position: absolute;
+    inset: 0 0 auto;
+    pointer-events: none;
+  }
 }
 
 .search-preview-meta + .search-preview-entry {

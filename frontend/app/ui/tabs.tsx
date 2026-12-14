@@ -45,7 +45,7 @@ export function TabPanel({
 }: ComponentPropsWithoutRef<typeof BaseTabs.Panel>) {
   return (
     <BaseTabs.Panel
-      className={`pt-5 outline-none [[hidden]]:hidden ${className}`}
+      className={`ui-tab-panel pt-5 outline-none [[hidden]]:hidden ${className}`}
       {...props}
     />
   )

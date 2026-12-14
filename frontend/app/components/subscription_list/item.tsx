@@ -2,6 +2,7 @@ import { useClient } from 'app/client'
 import { extract_meta, formatBytes } from 'app/util'
 import Button from 'app/ui/button'
 import Icon from 'app/ui/icon'
+import Resize from 'app/ui/resize'
 import { notify } from 'app/ui/toast'
 import type { Meta, Subscription, WithId } from 'forrit-client'
 import { useEffect, useRef, useState } from 'react'
@@ -108,8 +109,9 @@ export default function SubscriptionItem({
       >
         <SubscriptionSummary subscription={subscription} />
       </MetaPanelSummary>
-      {editing ? (
-          <div className="col-span-full border-t border-edge bg-background/50 p-4 sm:p-5">
+      <Resize className="col-span-full min-w-0">
+        {editing ? (
+          <div className="border-t border-edge bg-background/50 p-4 sm:p-5">
             <SubscriptionForm
               busy={busy}
               init={subscription}
@@ -118,9 +120,9 @@ export default function SubscriptionItem({
               onSubmit={(next) => void save(next)}
             />
           </div>
-      ) : null}
-      {confirming ? (
-          <div className="col-span-full flex flex-wrap items-center justify-between gap-3 border-t border-edge bg-red-50/60 px-4 py-3 sm:px-5">
+        ) : null}
+        {confirming ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-edge bg-red-50/60 px-4 py-3 sm:px-5">
             <p className="m-0 text-sm text-danger">确认删除这个订阅？</p>
             <div className="flex gap-2">
               <Button
@@ -139,7 +141,8 @@ export default function SubscriptionItem({
               </Button>
             </div>
           </div>
-      ) : null}
+        ) : null}
+      </Resize>
     </article>
   )
 }
