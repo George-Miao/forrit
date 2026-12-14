@@ -76,6 +76,13 @@ export type ConfigSourceInput =
 export type ConfigSourceView =
   components['schemas']['forrit_server.config.SourceView']
 
+type NotificationPage =
+  paths['/notifications']['get']['responses'][200]['content'][JsonMedia]
+export type NotificationSettings =
+  paths['/notifications/settings']['get']['responses'][200]['content'][JsonMedia]
+export type NotificationSettingsUpdate =
+  NonNullable<paths['/notifications/settings']['put']['requestBody']>['content'][JsonMedia]
+
 // [resource, cursor?]
 type InfKey = [string, string?]
 
@@ -91,7 +98,8 @@ const get_key =
 const throw_it = <T extends Operation, O>(
   resp: FetchResponse<T, O, JsonMedia>,
 ) => {
-  if (resp.error) throw resp.error
+  if (!resp.response.ok)
+    throw resp.error ?? new Error(`请求失败（${resp.response.status}）`)
   return resp.data
 }
 
@@ -151,6 +159,48 @@ export const updateConfiguration = (
 ): Promise<ConfigView> =>
   createClient()
     .PATCH('/config', { body: update })
+    .then(throw_it)
+    .then(require_data)
+
+type NotificationKey = [resource: 'notifications', cursor?: string]
+
+export const useNotifications = () =>
+  useSWRInfinite(
+    (index: number, previous: NotificationPage | null): NotificationKey | null =>
+      index === 0
+        ? ['notifications']
+        : previous?.next
+          ? ['notifications', previous.next]
+          : null,
+    ([, cursor]: NotificationKey) =>
+      createClient()
+        .GET('/notifications', { params: { query: { cursor } } })
+        .then(throw_it)
+        .then(require_data),
+    { revalidateFirstPage: false },
+  )
+
+export async function markNotificationsRead(id?: string): Promise<void> {
+  await createClient()
+    .PATCH('/notifications/read', { body: id === undefined ? {} : { id } })
+    .then(throw_it)
+}
+
+export const useNotificationSettings = () =>
+  handle(
+    useSWR(['notification-settings'], () =>
+      createClient()
+        .GET('/notifications/settings')
+        .then(throw_it)
+        .then(require_data)
+    )
+  )
+
+export const updateNotificationSettings = (
+  update: NotificationSettingsUpdate,
+): Promise<NotificationSettings> =>
+  createClient()
+    .PUT('/notifications/settings', { body: update })
     .then(throw_it)
     .then(require_data)
 

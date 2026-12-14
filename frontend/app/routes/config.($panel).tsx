@@ -1,4 +1,10 @@
-import type { MetaFunction } from '@remix-run/react'
+import {
+  type ClientLoaderFunctionArgs,
+  type MetaFunction,
+  redirect,
+  useLoaderData,
+  useNavigate,
+} from '@remix-run/react'
 import {
   type ConfigField,
   type ConfigSourceInput,
@@ -11,15 +17,32 @@ import {
   useConfiguration,
 } from 'app/client'
 import Loading from 'app/components/loading'
+import NotificationSettings from 'app/components/notification_settings'
 import PageHeader from 'app/components/page_header'
 import WidthLimit from 'app/components/width_limit'
 import Button from 'app/ui/button'
 import Icon from 'app/ui/icon'
+import Resize from 'app/ui/resize'
 import { Tab, TabIndicator, TabList, TabPanel, TabRoot } from 'app/ui/tabs'
 import { notify } from 'app/ui/toast'
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react'
 
 export const meta: MetaFunction = () => [{ title: '配置 | Forrit' }]
+
+const panels = [
+  { value: 'resolver', icon: 'search', label: '解析器' },
+  { value: 'source', icon: 'activity', label: '订阅源' },
+  { value: 'subscription', icon: 'heart', label: '订阅' },
+  { value: 'downloader', icon: 'download', label: '下载器' },
+  { value: 'http', icon: 'hardDrive', label: 'HTTP' },
+  { value: 'notification', icon: 'bell', label: '通知' },
+] as const
+
+export function clientLoader({ params }: ClientLoaderFunctionArgs) {
+  const panel = panels.find(({ value }) => value === params.panel)
+  if (!panel) throw redirect('/config/resolver')
+  return panel.value
+}
 
 type Draft = boolean | string
 
@@ -654,141 +677,143 @@ function SourceCreator({
           {open ? '取消' : '新增源'}
         </Button>
       </div>
-      {open ? (
-        <form
-          className="grid gap-4 border-t border-edge px-5 py-5 sm:grid-cols-2"
-          onSubmit={submit}
-        >
-          <label className="grid gap-1 text-sm">
-            <span>名称</span>
-            <input
-              autoFocus
-              className={inputClass}
-              disabled={saving}
-              onChange={(event) => setName(event.target.value)}
-              placeholder="例如 anime"
-              value={name}
-            />
-          </label>
-          <label className="grid gap-1 text-sm">
-            <span>类型</span>
-            <select
-              className={inputClass}
-              disabled={saving}
-              onChange={(event) => setKind(event.target.value as SourceKind)}
-              value={kind}
-            >
-              {Object.entries(sourceKindLabels).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="grid gap-1 text-sm">
-            <span>更新间隔</span>
-            <input
-              className={inputClass}
-              disabled={saving}
-              onChange={(event) => setInterval(event.target.value)}
-              value={interval}
-            />
-          </label>
-          {kind === 'rss' ? (
+      <Resize>
+        {open ? (
+          <form
+            className="grid gap-4 border-t border-edge px-5 py-5 sm:grid-cols-2"
+            onSubmit={submit}
+          >
             <label className="grid gap-1 text-sm">
-              <span>源地址</span>
+              <span>名称</span>
+              <input
+                autoFocus
+                className={inputClass}
+                disabled={saving}
+                onChange={(event) => setName(event.target.value)}
+                placeholder="例如 anime"
+                value={name}
+              />
+            </label>
+            <label className="grid gap-1 text-sm">
+              <span>类型</span>
+              <select
+                className={inputClass}
+                disabled={saving}
+                onChange={(event) => setKind(event.target.value as SourceKind)}
+                value={kind}
+              >
+                {Object.entries(sourceKindLabels).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="grid gap-1 text-sm">
+              <span>更新间隔</span>
               <input
                 className={inputClass}
                 disabled={saving}
-                onChange={(event) => setUrl(event.target.value)}
-                placeholder="https://example.com/feed.xml"
-                value={url}
+                onChange={(event) => setInterval(event.target.value)}
+                value={interval}
               />
             </label>
-          ) : null}
-          {kind === 'nyaa' ? (
-            <label className="grid gap-1 text-sm">
-              <span>分类</span>
-              <input
-                className={inputClass}
-                disabled={saving}
-                onChange={(event) => setCategory(event.target.value)}
-                value={category}
-              />
-            </label>
-          ) : null}
-          {kind === 'acg_rip' ? (
-            <>
+            {kind === 'rss' ? (
               <label className="grid gap-1 text-sm">
-                <span>分区</span>
+                <span>源地址</span>
+                <input
+                  className={inputClass}
+                  disabled={saving}
+                  onChange={(event) => setUrl(event.target.value)}
+                  placeholder="https://example.com/feed.xml"
+                  value={url}
+                />
+              </label>
+            ) : null}
+            {kind === 'nyaa' ? (
+              <label className="grid gap-1 text-sm">
+                <span>分类</span>
+                <input
+                  className={inputClass}
+                  disabled={saving}
+                  onChange={(event) => setCategory(event.target.value)}
+                  value={category}
+                />
+              </label>
+            ) : null}
+            {kind === 'acg_rip' ? (
+              <>
+                <label className="grid gap-1 text-sm">
+                  <span>分区</span>
+                  <input
+                    className={inputClass}
+                    disabled={saving}
+                    inputMode="numeric"
+                    onChange={(event) => setZone(event.target.value)}
+                    placeholder="全部"
+                    value={zone}
+                  />
+                </label>
+                <label className="grid gap-1 text-sm">
+                  <span>起始页</span>
+                  <input
+                    className={inputClass}
+                    disabled={saving}
+                    inputMode="numeric"
+                    onChange={(event) => setPage(event.target.value)}
+                    placeholder="默认"
+                    value={page}
+                  />
+                </label>
+              </>
+            ) : null}
+            {kind !== 'rss' ? (
+              <label className="grid gap-1 text-sm">
+                <span>历史加载页数</span>
                 <input
                   className={inputClass}
                   disabled={saving}
                   inputMode="numeric"
-                  onChange={(event) => setZone(event.target.value)}
-                  placeholder="全部"
-                  value={zone}
+                  onChange={(event) => setHistoryPages(event.target.value)}
+                  placeholder="不加载"
+                  value={historyPages}
                 />
               </label>
-              <label className="grid gap-1 text-sm">
-                <span>起始页</span>
-                <input
-                  className={inputClass}
-                  disabled={saving}
-                  inputMode="numeric"
-                  onChange={(event) => setPage(event.target.value)}
-                  placeholder="默认"
-                  value={page}
-                />
-              </label>
-            </>
-          ) : null}
-          {kind !== 'rss' ? (
-            <label className="grid gap-1 text-sm">
-              <span>历史加载页数</span>
-              <input
-                className={inputClass}
-                disabled={saving}
-                inputMode="numeric"
-                onChange={(event) => setHistoryPages(event.target.value)}
-                placeholder="不加载"
-                value={historyPages}
-              />
-            </label>
-          ) : null}
-          <div className="flex items-center justify-between gap-3 text-sm">
-            <span>启用</span>
-            <Toggle
-              checked={enable}
-              disabled={saving}
-              label="启用新订阅源"
-              onChange={setEnable}
-            />
-          </div>
-          {kind !== 'nyaa' ? (
+            ) : null}
             <div className="flex items-center justify-between gap-3 text-sm">
-              <span>拒绝非种子项目</span>
+              <span>启用</span>
               <Toggle
-                checked={denyNonTorrent}
+                checked={enable}
                 disabled={saving}
-                label="拒绝非种子项目"
-                onChange={setDenyNonTorrent}
+                label="启用新订阅源"
+                onChange={setEnable}
               />
             </div>
-          ) : null}
-          <div className="flex items-center justify-between gap-3 sm:col-span-2">
-            <span
-              className="text-xs text-danger"
-              role={error ? 'alert' : undefined}
-            >
-              {error}
-            </span>
-            <Button disabled={saving} type="submit" variant="primary">
-              创建
-            </Button>
-          </div>
-        </form>
-      ) : null}
+            {kind !== 'nyaa' ? (
+              <div className="flex items-center justify-between gap-3 text-sm">
+                <span>拒绝非种子项目</span>
+                <Toggle
+                  checked={denyNonTorrent}
+                  disabled={saving}
+                  label="拒绝非种子项目"
+                  onChange={setDenyNonTorrent}
+                />
+              </div>
+            ) : null}
+            <div className="flex items-center justify-between gap-3 sm:col-span-2">
+              <span
+                className="text-xs text-danger"
+                role={error ? 'alert' : undefined}
+              >
+                {error}
+              </span>
+              <Button disabled={saving} type="submit" variant="primary">
+                创建
+              </Button>
+            </div>
+          </form>
+        ) : null}
+      </Resize>
     </section>
   )
 }
@@ -818,22 +843,33 @@ function Section({
         </div>
         {action}
       </div>
-      <div className="divide-y divide-edge px-5">
-        {before}
-        {fields.map(renderField)}
-      </div>
+      <Resize>
+        <div className="divide-y divide-edge px-5">
+          {before}
+          {fields.map(renderField)}
+        </div>
+      </Resize>
     </section>
   )
 }
 
 function ConfigurationEditor({ initial }: { initial: ConfigView }) {
+  const panel = useLoaderData<typeof clientLoader>()
+  const navigate = useNavigate()
   const [view, setView] = useState(initial)
   const [drafts, setDrafts] = useState<Record<string, Draft>>({})
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState<Set<string>>(new Set())
   const [savedAt, setSavedAt] = useState<Date | null>(null)
+  const [notificationsOpened, setNotificationsOpened] = useState(
+    panel === 'notification',
+  )
   const viewRef = useRef(view)
   const queue = useRef<Promise<void>>(Promise.resolve())
+
+  useEffect(() => {
+    if (panel === 'notification') setNotificationsOpened(true)
+  }, [panel])
 
   useEffect(() => {
     viewRef.current = view
@@ -1078,100 +1114,97 @@ function ConfigurationEditor({ initial }: { initial: ConfigView }) {
               : null}
         </span>
       </div>
-      <TabRoot className="min-w-0" defaultValue="resolver">
+      <TabRoot
+        className="min-w-0"
+        value={panel}
+        onValueChange={(value) => {
+          if (value) navigate(`/config/${value}`, { preventScrollReset: true })
+        }}
+      >
         <TabList aria-label="配置分类">
-          <Tab value="resolver">
-            <Icon className="text-base" name="search" />
-            解析器
-          </Tab>
-          <Tab value="sources">
-            <Icon className="text-base" name="activity" />
-            订阅源
-          </Tab>
-          <Tab value="subscription">
-            <Icon className="text-base" name="bell" />
-            订阅
-          </Tab>
-          <Tab value="downloader">
-            <Icon className="text-base" name="download" />
-            下载器
-          </Tab>
-          <Tab value="http">
-            <Icon className="text-base" name="hardDrive" />
-            HTTP
-          </Tab>
+          {panels.map(({ value, icon, label }) => (
+            <Tab key={value} value={value}>
+              <Icon className="text-base" name={icon} />
+              {label}
+            </Tab>
+          ))}
           <TabIndicator />
         </TabList>
-        <TabPanel value="resolver">
-          <Section
-            description="配置元数据解析器"
-            fields={resolver}
-            renderField={renderField}
-            title="解析器"
-          />
-        </TabPanel>
-        <TabPanel value="sources">
-          <div className="grid gap-5">
-            <SourceCreator
-              names={view.sources.map((source) => source.name)}
-              onCreate={createSource}
-              saving={sourceSaving}
+        <Resize className="relative" switchKey={panel}>
+          <TabPanel value="resolver">
+            <Section
+              description="配置元数据解析器"
+              fields={resolver}
+              renderField={renderField}
+              title="解析器"
             />
-            {view.sources.map((source) => (
-              <Section
-                action={
-                  source.deletable ? (
-                    <Button
-                      aria-label={`删除订阅源 ${source.name}`}
-                      disabled={sourceSaving}
-                      onClick={() => deleteSource(source)}
-                      type="button"
-                      variant="danger"
-                    >
-                      删除
-                    </Button>
-                  ) : null
-                }
-                description={`${sourceKindLabels[source.kind]} 订阅源`}
-                fields={sources.get(source.name) ?? []}
-                key={source.name}
-                renderField={renderField}
-                title={source.name}
+          </TabPanel>
+          <TabPanel value="source">
+            <div className="grid gap-5">
+              <SourceCreator
+                names={view.sources.map((source) => source.name)}
+                onCreate={createSource}
+                saving={sourceSaving}
               />
-            ))}
-            {view.sources.length === 0 ? (
-              <div className="rounded-md border border-dashed border-edge p-8 text-center text-sm text-muted">
-                暂无订阅源
-              </div>
-            ) : null}
-          </div>
-        </TabPanel>
-        <TabPanel value="subscription">
-          <Section
-            description="配置订阅过滤规则"
-            fields={subscription}
-            renderField={renderField}
-            title="订阅"
-          />
-        </TabPanel>
-        <TabPanel value="downloader">
-          <Section
-            before={downloaderSetup}
-            description="配置当前下载器"
-            fields={visibleDownloader}
-            renderField={renderField}
-            title="下载器"
-          />
-        </TabPanel>
-        <TabPanel value="http">
-          <Section
-            before={authSetup}
-            description="配置 HTTP 服务"
-            fields={visibleHttp}
-            renderField={renderField}
-            title="HTTP 服务"
-          />
-        </TabPanel>
+              {view.sources.map((source) => (
+                <Section
+                  action={
+                    source.deletable ? (
+                      <Button
+                        aria-label={`删除订阅源 ${source.name}`}
+                        disabled={sourceSaving}
+                        onClick={() => deleteSource(source)}
+                        type="button"
+                        variant="danger"
+                      >
+                        删除
+                      </Button>
+                    ) : null
+                  }
+                  description={`${sourceKindLabels[source.kind]} 订阅源`}
+                  fields={sources.get(source.name) ?? []}
+                  key={source.name}
+                  renderField={renderField}
+                  title={source.name}
+                />
+              ))}
+              {view.sources.length === 0 ? (
+                <div className="rounded-md border border-dashed border-edge p-8 text-center text-sm text-muted">
+                  暂无订阅源
+                </div>
+              ) : null}
+            </div>
+          </TabPanel>
+          <TabPanel value="subscription">
+            <Section
+              description="配置订阅过滤规则"
+              fields={subscription}
+              renderField={renderField}
+              title="订阅"
+            />
+          </TabPanel>
+          <TabPanel value="downloader">
+            <Section
+              before={downloaderSetup}
+              description="配置当前下载器"
+              fields={visibleDownloader}
+              renderField={renderField}
+              title="下载器"
+            />
+          </TabPanel>
+          <TabPanel value="http">
+            <Section
+              before={authSetup}
+              description="配置 HTTP 服务"
+              fields={visibleHttp}
+              renderField={renderField}
+              title="HTTP 服务"
+            />
+          </TabPanel>
+          <TabPanel keepMounted={notificationsOpened} value="notification">
+            <NotificationSettings />
+          </TabPanel>
+        </Resize>
       </TabRoot>
     </div>
   )
@@ -1180,8 +1213,10 @@ function ConfigurationEditor({ initial }: { initial: ConfigView }) {
 export default function ConfigurationPage() {
   return (
     <>
-      <PageHeader routes={[{ href: '/meta', name: '番剧' }, { name: '配置' }]}>
-        <h1 className="m-0 text-4xl font-600 text-[rgb(28_31_35/80%)]">配置</h1>
+      <PageHeader>
+        <h1 className="m-0 text-4xl font-600 text-[rgb(28_31_35/80%)]">
+          配置
+        </h1>
       </PageHeader>
       <WidthLimit className="py-8" maxWidth="960px">
         <Loading size="large" useData={useConfiguration}>

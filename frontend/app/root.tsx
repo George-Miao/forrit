@@ -41,7 +41,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
             <header className="border-b border-edge bg-surface">
               <nav
                 aria-label="主要导航"
-                className="flex min-h-15 items-center gap-2 px-4 sm:gap-8 sm:px-16"
+                className="flex min-h-15 items-center gap-2 px-4 sm:gap-4 sm:px-8 lg:gap-8 lg:px-16"
               >
                 <NavLink
                   aria-label="返回首页"
@@ -72,13 +72,17 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 ))}
                 <span className="flex-1" />
                 <SearchControl />
-                <button
+                <NavLink
                   aria-label="通知"
-                  className="ui-icon-button hidden text-xl sm:inline-flex"
-                  type="button"
+                  className={({ isActive }) =>
+                    `ui-icon-button shrink-0 text-xl no-underline ${
+                      isActive ? 'text-text' : ''
+                    }`
+                  }
+                  to="/notifications"
                 >
                   <Icon className="text-lg" name="bell" />
-                </button>
+                </NavLink>
                 <a
                   aria-label="GitHub"
                   className="ui-icon-button hidden text-xl sm:inline-flex"
