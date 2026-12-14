@@ -57,7 +57,9 @@ impl Forrit {
         let col = self.col.clone();
         let config = self.config.clone();
         Actor::spawn(Some("supervisor".to_owned()), self, ()).await?;
+        let notifier = tokio::spawn(col.notifier.clone().run());
         api::run(col, config).await;
+        notifier.abort();
         Ok(())
     }
 }

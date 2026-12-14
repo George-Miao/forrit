@@ -176,7 +176,7 @@ pub struct Subscription {
     /// Exclude the entry if it matches include regex (overrides include)
     pub exclude: Option<String>,
     /// Exclude the entry if it's smaller than min_size
-    pub min_size: Option<u64>, // TODO: Implement size filter
+    pub min_size: Option<u64>,
     /// Exclude the entry if it's bigger than max_size
     pub max_size: Option<u64>,
 }

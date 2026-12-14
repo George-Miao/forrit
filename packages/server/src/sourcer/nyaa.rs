@@ -30,9 +30,9 @@ impl NyaaActor {
         }
     }
 
-    async fn load_page(&self, page: NonZeroU32) -> Result<(), ractor::ActorProcessingErr> {
+    async fn load_page(&self, page: NonZeroU32, regular: bool) -> Result<(), ractor::ActorProcessingErr> {
         let url = self.config.rss_url(page);
-        (|| self.rss.load_url_with(url.as_str(), prepare_item))
+        (|| self.rss.load_url_with(url.as_str(), regular, prepare_item))
             .retry(retry_backoff())
             .notify(|error, delay| {
                 warn!(%error, ?delay, %url, "Failed to load Nyaa page, retrying");
@@ -49,7 +49,7 @@ impl NyaaActor {
 
         for page in 1..=pages.get() {
             let page = NonZeroU32::new(page).expect("history page is non-zero");
-            if let Err(error) = self.load_page(page).await {
+            if let Err(error) = self.load_page(page, false).await {
                 let url = self.config.rss_url(page);
                 tracing::warn!(%error, %url, "Failed to load Nyaa history page");
                 break;
@@ -81,10 +81,12 @@ impl Actor for NyaaActor {
         myself: ractor::ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ractor::ActorProcessingErr> {
+        // Check the live page before history can mark its new releases as seen.
+        let state = self.rss.pre_start(myself.clone(), args).await?;
         if self.load_history {
             myself.send_message(SourcerMessage::LoadHistory)?;
         }
-        self.rss.pre_start(myself, args).await
+        Ok(state)
     }
 
     fn post_stop(
@@ -103,13 +105,10 @@ impl Actor for NyaaActor {
     ) -> Result<(), ractor::ActorProcessingErr> {
         match message {
             SourcerMessage::LoadHistory => {
-                let this = self.clone();
-                tokio::spawn(async move {
-                    this.load_history().await;
-                });
+                self.load_history().await;
             }
             SourcerMessage::Update => {
-                self.load_page(NonZeroU32::MIN).await?;
+                self.load_page(NonZeroU32::MIN, true).await?;
             }
         }
         Ok(())

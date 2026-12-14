@@ -19,6 +19,7 @@ webui = []
 [dependencies]
 forrit-core = { workspace = true, features = ["mongodb_pagination"] }
 forrit-config = { workspace = true }
+forrit-notify = { workspace = true }
 
 backon = { workspace = true }
 tap = { workspace = true }

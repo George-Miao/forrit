@@ -87,7 +87,15 @@ Manages subscription related operations. Received update from sourcers and send 
 
 ### Notifier
 
-TODO
+The shared inbox shows new torrent releases that match a subscription.
+Forrit does not notify for a feed's first check or for explicit history loads.
+
+Notification settings use the same HTTP authentication as the rest of Forrit.
+You can send notifications to ntfy, Telegram, Discord, Gotify, Slack, Pushover,
+SMTP email, and HTTP webhooks. Select all destinations or set a fallback order.
+Destinations in the always-send list receive messages independently.
+Use `[notifications]` in the server configuration file to set a default policy.
+A policy saved in the web settings page overrides the default.
 
 ### Downloader
 
@@ -109,7 +117,6 @@ The `frontend` package is a Remix + Vite app styled with Semi UI. It uses the Op
 - [x] (Server) RSS html Sanitization (w/ [ammonia](https://github.com/rust-ammonia/ammonia))
 - [x] (Server) Read torrent info for better resolution and file size
 - [ ] (Server) Transmission API
-- [ ] (Server) Notifier (w/ [pling](https://github.com/EdJoPaTo/pling))
 - [x] (Server) Search
 - [ ] (Server) Events
 

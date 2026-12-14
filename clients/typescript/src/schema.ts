@@ -321,6 +321,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["forrit_server.notifier.api.list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/notifications/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["forrit_server.notifier.api.mark_read"];
+        trace?: never;
+    };
+    "/notifications/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["forrit_server.notifier.api.get_settings"];
+        put: operations["forrit_server.notifier.api.save"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/search": {
         parameters: {
             query?: never;
@@ -696,6 +744,51 @@ export interface components {
             deletable: boolean;
             kind: components["schemas"]["forrit_server.config.SourceKind"];
             name: string;
+        };
+        /** @enum {string} */
+        "forrit_server.notifier.Mode": "all" | "fallback";
+        "forrit_server.notifier.api.InputDestination": {
+            credential?: string | null;
+            endpoint: string;
+            id: string;
+            kind: string;
+            sender: string;
+            target: string;
+        };
+        "forrit_server.notifier.api.Item": {
+            created_at: string;
+            delivery: string;
+            entry_id: string;
+            id: string;
+            read: boolean;
+            title: string;
+        };
+        "forrit_server.notifier.api.Page": {
+            items: components["schemas"]["forrit_server.notifier.api.Item"][];
+            next?: string | null;
+        };
+        "forrit_server.notifier.api.Policy_3Cforrit_server.notifier.api.InputDestination_3E": {
+            always: string[];
+            destinations: components["schemas"]["forrit_server.notifier.api.InputDestination"][];
+            mode: components["schemas"]["forrit_server.notifier.Mode"];
+            order: string[];
+        };
+        "forrit_server.notifier.api.Policy_3Cforrit_server.notifier.api.PublicDestination_3E": {
+            always: string[];
+            destinations: components["schemas"]["forrit_server.notifier.api.PublicDestination"][];
+            mode: components["schemas"]["forrit_server.notifier.Mode"];
+            order: string[];
+        };
+        "forrit_server.notifier.api.PublicDestination": {
+            credential_set: boolean;
+            endpoint: string;
+            id: string;
+            kind: string;
+            sender: string;
+            target: string;
+        };
+        "forrit_server.notifier.api.Read": {
+            id?: string | null;
         };
         /** @enum {string} */
         "forrit_server.search.model.MatchField": "meta_title" | "tmdb_name" | "alias" | "entry_title" | "parsed_title" | "torrent_name";
@@ -2508,6 +2601,279 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["forrit_core.model.UpdateResult"];
+                };
+            };
+            /** @description The request could not be understood by the server due to malformed syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The requested resource could not be found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The server timed out waiting for the request. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The request could not be processed because of a conflict in the request. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The server encountered an internal error while processing this request. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+        };
+    };
+    "forrit_server.notifier.api.list": {
+        parameters: {
+            query?: {
+                /** @description Get parameter `cursor` from request url query. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Response with json format data */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["forrit_server.notifier.api.Page"];
+                };
+            };
+            /** @description The request could not be understood by the server due to malformed syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The requested resource could not be found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The server timed out waiting for the request. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The request could not be processed because of a conflict in the request. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The server encountered an internal error while processing this request. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+        };
+    };
+    "forrit_server.notifier.api.mark_read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Extract json format data from request. */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["forrit_server.notifier.api.Read"];
+            };
+        };
+        responses: {
+            /** @description Response with json format data */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": boolean;
+                };
+            };
+            /** @description The request could not be understood by the server due to malformed syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The requested resource could not be found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The server timed out waiting for the request. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The request could not be processed because of a conflict in the request. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The server encountered an internal error while processing this request. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+        };
+    };
+    "forrit_server.notifier.api.get_settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Response with json format data */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["forrit_server.notifier.api.Policy_3Cforrit_server.notifier.api.PublicDestination_3E"];
+                };
+            };
+            /** @description The request could not be understood by the server due to malformed syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The requested resource could not be found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The server timed out waiting for the request. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The request could not be processed because of a conflict in the request. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+            /** @description The server encountered an internal error while processing this request. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["salvo_core.http.errors.status_error.StatusError"];
+                };
+            };
+        };
+    };
+    "forrit_server.notifier.api.save": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Extract json format data from request. */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["forrit_server.notifier.api.Policy_3Cforrit_server.notifier.api.InputDestination_3E"];
+            };
+        };
+        responses: {
+            /** @description Response with json format data */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["forrit_server.notifier.api.Policy_3Cforrit_server.notifier.api.PublicDestination_3E"];
                 };
             };
             /** @description The request could not be understood by the server due to malformed syntax. */

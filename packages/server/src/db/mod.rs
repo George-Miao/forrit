@@ -66,6 +66,7 @@ pub struct Collections {
     pub alias: AliasStorage,
     pub search: Search,
     pub config: ConfigStore,
+    pub(crate) notifier: crate::notifier::Notifier,
 }
 
 impl Collections {
@@ -77,6 +78,7 @@ impl Collections {
         let alias = AliasStorage::new(db.collection("alias")).await?;
         let search = Search::new(meta.get.clone(), entry.get.clone(), alias.get.clone());
         let config = ConfigStore::new(db, layers).await?;
+        let notifier = crate::notifier::Notifier::new(db, config.handle()).await?;
 
         let this = Self {
             migration,
@@ -86,6 +88,7 @@ impl Collections {
             alias,
             search,
             config,
+            notifier,
         };
         this.migrate().await?;
         this.search.ensure_indexes().await?;

@@ -49,6 +49,7 @@ impl Handler for Collections {
         depot.insert_typed(self.alias.clone());
         depot.insert_typed(self.search.clone());
         depot.insert_typed(self.config.clone());
+        depot.insert_typed(self.notifier.clone());
     }
 }
 
@@ -109,6 +110,7 @@ pub fn api() -> Router {
         .push(dispatcher_api())
         .push(search_api())
         .push(config_api())
+        .push(crate::notifier::router())
         .push(entry_api)
         .push(meta_api)
         .push(alias_api)

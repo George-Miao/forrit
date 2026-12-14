@@ -1,6 +1,6 @@
 use forrit_config::Config;
 use forrit_core::model::{
-    Download, DownloadState, Entry, EntryBase, Job, PartialEntry, SubscribeGroups, Subscription, WithId,
+    Download, DownloadState, EntryBase, Job, PartialEntry, SubscribeGroups, Subscription, WithId,
 };
 use futures::{Stream, TryStreamExt, future::ready};
 use mongodb::bson::{doc, oid::ObjectId};
@@ -37,8 +37,10 @@ pub async fn download_entry(entry: WithId<PartialEntry>) -> WithId<Job> {
         .expect(RECV_ERR)
 }
 
-pub fn new_entry(entry: Entry) {
-    actor().send_message(Message::NewEntry { entry }).expect(SEND_ERR);
+pub(crate) fn new_entry(entry: WithId<PartialEntry>, notify: bool) {
+    actor()
+        .send_message(Message::NewEntry { entry, notify })
+        .expect(SEND_ERR);
 }
 
 pub fn refresh_subscription(meta_id: ObjectId) {
@@ -52,7 +54,13 @@ pub async fn start(db: &Collections, supervisor: ActorCell, config: &Config) -> 
         RegexSet::new(&config.subscription.exclude).expect("Invalid global subscription exclude filter");
     Actor::spawn_linked(
         Some(SubscriptionActor::NAME.to_owned()),
-        SubscriptionActor::new(db.meta.clone(), db.entry.clone(), db.jobs.clone(), global_exclude),
+        SubscriptionActor {
+            meta: db.meta.clone(),
+            entry: db.entry.clone(),
+            job: db.jobs.clone(),
+            notifier: db.notifier.clone(),
+            global_exclude,
+        },
         (),
         supervisor,
     )
@@ -65,7 +73,8 @@ pub async fn start(db: &Collections, supervisor: ActorCell, config: &Config) -> 
 #[derive(Debug)]
 pub enum Message {
     NewEntry {
-        entry: Entry,
+        entry: WithId<PartialEntry>,
+        notify: bool,
     },
     RefreshSubscription {
         meta_id: ObjectId,
@@ -82,19 +91,11 @@ struct SubscriptionActor {
     entry: EntryStorage,
     job: Storage<Job>,
     global_exclude: RegexSet,
+    notifier: crate::notifier::Notifier,
 }
 
 impl SubscriptionActor {
     pub const NAME: &'static str = "subscription";
-
-    pub fn new(meta: MetaStorage, entry: EntryStorage, job: Storage<Job>, global_exclude: RegexSet) -> Self {
-        Self {
-            meta,
-            entry,
-            job,
-            global_exclude,
-        }
-    }
 
     fn sub_wants_entry(&self, sub: &Subscription, entry: &EntryBase) -> bool {
         if is_globally_excluded(&self.global_exclude, &entry.title) {
@@ -109,7 +110,9 @@ impl SubscriptionActor {
             return false;
         };
 
-        // TODO: Implement other filter
+        if sub.min_size.is_some_and(|min| entry.size < min) || sub.max_size.is_some_and(|max| entry.size > max) {
+            return false;
+        }
         if let Some(include) = &sub.include {
             let Ok(regex) = Regex::new(include) else {
                 warn!(pattern = include, "Ignoring subscription with invalid include regex");
@@ -245,11 +248,14 @@ impl Actor for SubscriptionActor {
         _: &mut Self::State,
     ) -> Result<(), ractor::ActorProcessingErr> {
         match message {
-            Message::NewEntry { entry } => {
+            Message::NewEntry { entry, notify } => {
+                let Some(meta_id) = entry.meta_id else {
+                    return Ok(());
+                };
                 debug!(?entry, "New entry");
                 let Some(sub) = self
                     .meta
-                    .get_by_oid(entry.meta_id)
+                    .get_by_oid(meta_id)
                     .await
                     .expect("db error")
                     .and_then(|x| x.inner.subscription)
@@ -261,9 +267,10 @@ impl Actor for SubscriptionActor {
                     return Ok(());
                 }
 
-                let entry = self.entry.insert(entry.into()).await.expect("db error");
-
-                self.download_one(entry.into(), Some(&sub)).await.expect("db error");
+                if notify {
+                    self.notifier.record(meta_id, &entry).await?;
+                }
+                self.download_one(entry, Some(&sub)).await?;
             }
             Message::DownloadEntry { entry, port } => {
                 let res = self.download_one(entry, None).await.expect("db error");

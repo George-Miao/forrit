@@ -779,6 +779,8 @@ fn duration(snapshot: &ConfigSnapshot, path: &str, value: Duration, apply: Apply
 }
 
 fn validate(config: &Config) -> Result<(), ConfigError> {
+    crate::notifier::validate_policy(&config.notifications)
+        .map_err(|reason| ConfigError::Invalid(reason.to_owned()))?;
     if config.resolver.tmdb_api_key.trim().is_empty() {
         return Err(ConfigError::Invalid("TMDB API key must not be empty".to_owned()));
     }

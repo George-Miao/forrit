@@ -49,7 +49,13 @@ pub async fn start(
 
         match &conf.ty {
             SourcerType::Rss(rss_conf) => {
-                let actor = rss::RssActor::new(Arc::new(rss_conf.clone()), REQ.clone(), db.entry.clone(), id.clone());
+                let actor = rss::RssActor::new(
+                    Arc::new(rss_conf.clone()),
+                    REQ.clone(),
+                    db.entry.clone(),
+                    db.notifier.clone(),
+                    id.clone(),
+                );
                 let (actor_ref, _) =
                     Actor::spawn_linked(format!("sourcer-{id}").pipe(Some), actor, (), supervisor.clone())
                         .await
@@ -64,7 +70,13 @@ pub async fn start(
                     update_interval: config.update_interval,
                     deny_non_torrent: config.deny_non_torrent,
                 });
-                let rss_actor = rss::RssActor::new(rss_config, REQ.clone(), db.entry.clone(), id.clone());
+                let rss_actor = rss::RssActor::new(
+                    rss_config,
+                    REQ.clone(),
+                    db.entry.clone(),
+                    db.notifier.clone(),
+                    id.clone(),
+                );
                 let actor = acg_rip::AcgRipActor::new(Arc::new(config.clone()), rss_actor, load_history.contains(&id));
                 let (actor_ref, _) =
                     Actor::spawn_linked(format!("sourcer-{id}").pipe(Some), actor, (), supervisor.clone())
@@ -80,7 +92,13 @@ pub async fn start(
                     update_interval: config.update_interval,
                     deny_non_torrent: false,
                 });
-                let rss_actor = rss::RssActor::new(rss_config, REQ.clone(), db.entry.clone(), id.clone());
+                let rss_actor = rss::RssActor::new(
+                    rss_config,
+                    REQ.clone(),
+                    db.entry.clone(),
+                    db.notifier.clone(),
+                    id.clone(),
+                );
                 let actor = nyaa::NyaaActor::new(Arc::new(config.clone()), rss_actor, load_history.contains(&id));
                 let (actor_ref, _) =
                     Actor::spawn_linked(format!("sourcer-{id}").pipe(Some), actor, (), supervisor.clone())
@@ -140,15 +158,15 @@ impl EntryStorage {
     //         .await
     // }
 
-    pub async fn exist(&self, torrent_name: &str, only_resolved: bool) -> MongoResult<bool> {
-        let mut query = doc! { BsonEntryIdx::TORRENT_NAME: torrent_name };
-        if only_resolved {
-            query.insert(BsonEntryIdx::META_ID, doc! { "$ne": null });
-        };
-        self.get.find_one(query).await?.is_some().pipe(Ok)
+    pub(crate) async fn contains_release(&self, guid: &str) -> MongoResult<bool> {
+        Ok(self
+            .get
+            .find_one(doc! { BsonEntryIdx::GUID: guid, BsonEntryIdx::META_ID: { "$ne": null } })
+            .await?
+            .is_some())
     }
 
-    pub async fn upsert(&self, entry: PartialEntry) -> CrudResult<BsonEntry> {
+    pub(crate) async fn upsert(&self, entry: PartialEntry) -> CrudResult<WithId<PartialEntry>> {
         let mut entry = entry;
         entry.base.description = entry
             .base
@@ -158,12 +176,13 @@ impl EntryStorage {
         let entry = BsonEntry::try_from(entry).map_err(|error| CrudError::InvalidResource(error.to_string()))?;
         let doc = mongodb::bson::serialize_to_document(&entry)?;
 
-        self.set
-            .update_one(doc! { BsonEntryIdx::GUID: &entry.guid }, doc! { "$set": doc })
+        let saved = self
+            .get
+            .find_one_and_update(doc! { BsonEntryIdx::GUID: &entry.guid }, doc! { "$set": doc })
             .upsert(true)
+            .return_document(mongodb::options::ReturnDocument::After)
             .await?;
-
-        Ok(entry)
+        Ok(saved.expect("upsert returns the updated release"))
     }
 }
 

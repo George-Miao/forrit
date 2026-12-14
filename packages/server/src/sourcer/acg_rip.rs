@@ -68,11 +68,12 @@ impl Actor for AcgRipActor {
         myself: ractor::ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ractor::ActorProcessingErr> {
+        // Check the live page before history can mark its new releases as seen.
+        let state = self.rss.pre_start(myself.clone(), args).await?;
         if self.load_history {
             myself.send_message(SourcerMessage::LoadHistory)?;
         }
-        let res = self.rss.pre_start(myself, args).await?;
-        Ok(res)
+        Ok(state)
     }
 
     fn post_stop(
@@ -91,10 +92,7 @@ impl Actor for AcgRipActor {
     ) -> Result<(), ractor::ActorProcessingErr> {
         match message {
             SourcerMessage::LoadHistory => {
-                let this = self.clone();
-                tokio::spawn(async move {
-                    this.load_history().await;
-                });
+                self.load_history().await;
                 Ok(())
             }
 

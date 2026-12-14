@@ -56,6 +56,51 @@ pub struct Config {
     /// HTTP related configuration
     #[serde(default)]
     pub http: HTTPConfig,
+
+    /// External notification configuration used until an administrator saves a
+    /// UI policy.
+    #[serde(default)]
+    pub notifications: NotificationPolicy,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationPolicy {
+    #[serde(default)]
+    pub mode: NotificationMode,
+    #[serde(default)]
+    pub destinations: Vec<NotificationDestination>,
+    #[serde(default)]
+    pub always: Vec<String>,
+    #[serde(default)]
+    pub order: Vec<String>,
+}
+
+impl std::fmt::Debug for NotificationPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationPolicy").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationMode {
+    #[default]
+    All,
+    Fallback,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationDestination {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub sender: String,
+    #[serde(default)]
+    pub credential: String,
 }
 
 /// Resolver configuration

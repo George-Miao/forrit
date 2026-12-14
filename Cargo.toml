@@ -25,6 +25,7 @@ arc-swap = "1.9.5"
 
 forrit-core = { version = "0.4.0", path = "packages/core" }
 forrit-config = { version = "0.4.0", path = "packages/config" }
+forrit-notify = { version = "0.4.0", path = "packages/notify" }
 
 ts-rs = { version = "11.1.0", features = ["no-serde-warnings"] }
 futures = { version = "0.3.34", default-features = false, features = ["async-await", "std"] }

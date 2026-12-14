@@ -10,7 +10,8 @@ Forrit is a bangumi tracker, subscription manager, and downloader. The repositor
 
 - `packages/core`: shared domain models, dates, and serialization/OpenAPI types.
 - `packages/config`: configuration loading and defaults.
-- `packages/server`: Salvo HTTP API, MongoDB persistence, actors, resolvers, RSS sources, downloaders, and the embedded web UI.
+- `packages/notify`: notification delivery, with one module per provider.
+- `packages/server`: Salvo HTTP API, MongoDB persistence, actors, resolvers, RSS sources, downloaders, notification routing, and the embedded web UI.
 - `clients/rust`: Rust API client.
 - `clients/typescript`: TypeScript API types generated from the server OpenAPI schema, plus hand-written exports.
 - `frontend/app`: Remix React application. Route modules live in `routes`; reusable UI lives in `components`.

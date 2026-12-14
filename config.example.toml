@@ -48,6 +48,21 @@ debug = false         # Default to true for release build and false for debug bu
 bind = "0.0.0.0:8080"
 api_path = "/api"
 
+# Configure notification destinations and routing in the web settings page,
+# or set a default policy below. A saved web policy overrides these defaults.
+
+# [notifications]
+# mode = "fallback"
+# order = ["phone"]
+# always = []
+#
+# [[notifications.destinations]]
+# id = "phone"
+# kind = "ntfy"
+# endpoint = "https://ntfy.sh"
+# target = "your-topic"
+# credential = ""
+
 [http.api_doc]
 enable = true
 path = "/doc"

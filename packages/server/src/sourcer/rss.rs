@@ -22,6 +22,7 @@ pub struct RssActor {
     client: Client,
     config: Arc<RssConfig>,
     entry: EntryStorage,
+    notifier: crate::notifier::Notifier,
     name: String,
 }
 
@@ -30,27 +31,38 @@ pub struct State {
 }
 
 impl RssActor {
-    pub fn new(config: Arc<RssConfig>, client: Client, entry: EntryStorage, name: String) -> Self {
+    pub(crate) fn new(
+        config: Arc<RssConfig>,
+        client: Client,
+        entry: EntryStorage,
+        notifier: crate::notifier::Notifier,
+        name: String,
+    ) -> Self {
         Self {
             client,
             config,
             entry,
+            notifier,
             name,
         }
     }
 
     pub async fn load_url(&self, url: &str) -> Result<(), ActorProcessingErr> {
-        self.load_url_with(url, Some).await
+        self.load_url_with(url, false, Some).await
     }
 
     pub async fn load_url_with(
         &self,
         url: &str,
+        regular: bool,
         prepare_item: impl Fn(rss::Item) -> Option<rss::Item>,
     ) -> Result<(), ActorProcessingErr> {
         let bytes = self.client.get(url).send().await?.error_for_status()?.bytes().await?;
 
-        rss::Channel::read_from(&bytes[..])?
+        let channel = rss::Channel::read_from(&bytes[..])?;
+        let feed = format!("{}:{}", self.name, self.config.url);
+        let notify = regular && self.notifier.has_baseline(&feed).await?;
+        channel
             .into_items()
             .into_iter()
             .filter_map(prepare_item)
@@ -60,12 +72,15 @@ impl RssActor {
                     return;
                 };
                 let partial = self.entry.upsert(partial).await.expect("db error");
-                if let Some(entry) = partial.inner.into_entry() {
-                    new_entry(entry);
+                if partial.meta_id.is_some() {
+                    new_entry(partial, notify);
                 }
             })
             .await;
 
+        if regular && !notify {
+            self.notifier.record_baseline(&feed).await?;
+        }
         Ok(())
     }
 
@@ -86,6 +101,11 @@ impl RssActor {
             return None;
         };
 
+        if self.entry.contains_release(&guid.value).await.expect("db error") {
+            debug!("Entry already exists");
+            return None;
+        }
+
         let info = match get_torrent_info(torrent.as_str()).await {
             Ok(info) => info,
             Err(error) => {
@@ -93,11 +113,6 @@ impl RssActor {
                 return None;
             }
         };
-
-        if self.entry.exist(&info.name, true).await.expect("db error") {
-            debug!("Entry already exists");
-            return None;
-        }
 
         if closure.mime_type.as_str() != "application/x-bittorrent" {
             info!(
@@ -180,7 +195,7 @@ impl Actor for RssActor {
         match msg {
             SourcerMessage::Update => {
                 debug!(actor = self.name, "Updating RSS");
-                (|| self.load_url(self.config.url.as_str()))
+                (|| self.load_url_with(self.config.url.as_str(), true, Some))
                     .retry(retry_backoff())
                     .notify(|error, delay| {
                         warn!(
@@ -249,9 +264,14 @@ mod tests {
             update_interval: Duration::from_secs(3600),
             deny_non_torrent: false,
         });
-        let (actor, handle) = Actor::spawn(None, RssActor::new(config, Client::new(), entry, "test".to_owned()), ())
-            .await
-            .unwrap();
+        let notifier = crate::notifier::Notifier::from_db(&database);
+        let (actor, handle) = Actor::spawn(
+            None,
+            RssActor::new(config, Client::new(), entry, notifier, "test".to_owned()),
+            (),
+        )
+        .await
+        .unwrap();
 
         tokio::time::timeout(Duration::from_secs(5), response_received)
             .await
