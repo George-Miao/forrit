@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 authors = ["George Miao <gm@miao.dev>"]
 edition = "2024"
-version = "0.4.0"
+version = "0.5.0"
 
 [workspace.dependencies]
 backon = { version = "1.6.0", default-features = false, features = ["std", "tokio-sleep"] }
@@ -23,9 +23,9 @@ salvo_core = "1.2.1"
 unicode-normalization = "0.1.26"
 arc-swap = "1.9.5"
 
-forrit-core = { version = "0.4.0", path = "packages/core" }
-forrit-config = { version = "0.4.0", path = "packages/config" }
-forrit-notify = { version = "0.4.0", path = "packages/notify" }
+forrit-core = { version = "0.5.0", path = "packages/core" }
+forrit-config = { version = "0.5.0", path = "packages/config" }
+forrit-notify = { version = "0.5.0", path = "packages/notify" }
 
 ts-rs = { version = "11.1.0", features = ["no-serde-warnings"] }
 futures = { version = "0.3.34", default-features = false, features = ["async-await", "std"] }
