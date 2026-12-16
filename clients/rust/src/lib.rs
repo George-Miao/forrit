@@ -1,7 +1,7 @@
 use std::{borrow::Borrow, marker::PhantomData};
 
 use bson::oid::ObjectId;
-use forrit_core::model::{UpdateResult, WithId};
+use forrit_core::model::{ListResult, UpdateResult, WithId};
 use reqwest::{Client, Url};
 
 use crate::resource::*;
@@ -78,8 +78,10 @@ impl<'a, R: Resource> ResourceClient<'a, R> {
             .get(self.url(None))
             .send()
             .await?
-            .json()
+            .error_for_status()?
+            .json::<ListResult<WithId<R>>>()
             .await
+            .map(|page| page.items)
             .map_err(Into::into)
     }
 
@@ -92,6 +94,7 @@ impl<'a, R: Resource> ResourceClient<'a, R> {
             .json(&data)
             .send()
             .await?
+            .error_for_status()?
             .text()
             .await?
             .parse()
@@ -106,6 +109,7 @@ impl<'a, R: Resource> ResourceClient<'a, R> {
             .get(self.url(Some(id.borrow())))
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await
             .map_err(Into::into)
@@ -120,6 +124,7 @@ impl<'a, R: Resource> ResourceClient<'a, R> {
             .json(&data)
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await
             .map_err(Into::into)
@@ -133,6 +138,7 @@ impl<'a, R: Resource> ResourceClient<'a, R> {
             .delete(self.url(Some(id.borrow())))
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await
             .map_err(Into::into)
@@ -145,12 +151,11 @@ mod test {
 
     #[tokio::test]
     async fn test_client() {
-        let c = ForritClient::new("http://localhost:8080").unwrap();
-        let list = c.entry().list().await.unwrap();
-        println!("{:#?}", list);
-        let id = list[0].id;
-        println!("{}", id);
-        let res = c.entry().get(id).await.unwrap();
-        assert_eq!(list[0], res)
+        let client = ForritClient::new("http://localhost:8080/api").unwrap();
+        let entries = client.entry();
+        let list = entries.list().await.unwrap();
+        let first = list.first().expect("test server must have at least one entry");
+        let entry = entries.get(first.id).await.unwrap();
+        assert_eq!(first, &entry);
     }
 }
