@@ -241,7 +241,8 @@ impl Search {
             groups.insert(id, Group {
                 meta,
                 direct: None,
-                entries: Vec::new(),
+                preview: Vec::new(),
+                matching_entry_count: 0,
                 latest: activity.get(&id).copied().unwrap_or(fallback),
             });
         }
@@ -262,45 +263,15 @@ impl Search {
             if let Some(id) = entry.entry.inner.meta_id
                 && let Some(group) = groups.get_mut(&id)
             {
-                group.entries.push(entry);
-            } else {
+                if meta_page.is_some() {
+                    group.add_entry(entry, preview_limit);
+                }
+            } else if unmatched_page.is_some() {
                 unmatched.push(entry);
             }
         }
 
-        let mut groups = groups
-            .into_values()
-            .filter(|group| group.direct.is_some() || !group.entries.is_empty())
-            .collect::<Vec<_>>();
-        for group in &mut groups {
-            group.entries.sort_by(compare_entries);
-        }
-        groups.sort_by(compare_groups);
-
-        let metadata = if let Some(Page { after, limit }) = meta_page {
-            let mut page = groups
-                .into_iter()
-                .filter(|group| {
-                    after
-                        .as_ref()
-                        .is_none_or(|cursor| compare_group_cursor(group, cursor) == Ordering::Greater)
-                })
-                .take(limit + 1)
-                .collect::<Vec<_>>();
-            let next_cursor = (page.len() > limit).then(|| {
-                page.truncate(limit);
-                encode_cursor(Cursor::Metadata(meta_cursor(
-                    page.last().expect("non-empty metadata page"),
-                )))
-            });
-            Some(SearchMetaPage {
-                items: page.into_iter().map(|group| group.into_public(preview_limit)).collect(),
-                next_cursor,
-            })
-        } else {
-            None
-        };
-
+        let metadata = meta_page.map(|Page { after, limit }| page_groups(groups.into_values(), after.as_ref(), limit));
         let unmatched_entries =
             unmatched_page.map(|Page { after, limit }| page_entries(unmatched, after.as_ref(), limit));
         Ok(SearchResult {
@@ -354,33 +325,50 @@ struct EntryCandidate {
 struct Group {
     meta: WithId<Meta>,
     direct: Option<RankedMatch>,
-    entries: Vec<EntryCandidate>,
+    preview: Vec<EntryCandidate>,
+    matching_entry_count: u64,
     latest: i64,
 }
 
 impl Group {
+    fn add_entry(&mut self, entry: EntryCandidate, limit: usize) {
+        self.matching_entry_count += u64::from(entry.matched.is_some());
+
+        // Most entries in a large group lose to the last preview hit.
+        let index = self
+            .preview
+            .iter()
+            .rposition(|other| compare_entries(other, &entry).is_le())
+            .map_or(0, |i| i + 1);
+        if index == limit {
+            return;
+        }
+        if self.preview.is_empty() {
+            self.preview.reserve_exact(limit);
+        } else if self.preview.len() == limit {
+            self.preview.pop();
+        }
+        self.preview.insert(index, entry);
+    }
+
     fn rank(&self) -> MatchRank {
+        // Both preview limits are positive, and entries are ordered by rank
+        // first.
+        let best_entry = self.preview.first().and_then(|entry| entry.matched.as_ref());
         self.direct
-            .as_ref()
-            .into_iter()
-            .chain(self.entries.iter().filter_map(|entry| entry.matched.as_ref()))
+            .iter()
+            .chain(best_entry)
             .map(|matched| matched.rank)
             .min()
             .expect("search group must contain a match")
     }
 
-    fn into_public(self, preview_limit: usize) -> SearchMetaGroup {
-        let matching_entry_count = self.entries.iter().filter(|entry| entry.matched.is_some()).count() as u64;
+    fn into_public(self) -> SearchMetaGroup {
         SearchMetaGroup {
             meta: self.meta,
             matched_by: self.direct.map(|matched| matched.matched),
-            entries: self
-                .entries
-                .into_iter()
-                .take(preview_limit)
-                .map(EntryCandidate::into_public)
-                .collect(),
-            matching_entry_count,
+            entries: self.preview.into_iter().map(EntryCandidate::into_public).collect(),
+            matching_entry_count: self.matching_entry_count,
         }
     }
 }
@@ -456,18 +444,38 @@ fn better(current: Option<RankedMatch>, candidate: RankedMatch) -> Option<Ranked
     }
 }
 
+fn select_page<T>(items: &mut Vec<T>, limit: usize, compare: impl Fn(&T, &T) -> Ordering) -> bool {
+    let has_more = items.len() > limit;
+    if has_more {
+        items.select_nth_unstable_by(limit, &compare);
+        items.truncate(limit);
+    }
+    items.sort_unstable_by(compare);
+    has_more
+}
+
+fn page_groups(groups: impl Iterator<Item = Group>, after: Option<&MetaCursor>, limit: usize) -> SearchMetaPage {
+    let mut groups = groups
+        .filter(|group| group.direct.is_some() || !group.preview.is_empty())
+        .filter(|group| after.is_none_or(|cursor| compare_group_cursor(group, cursor) == Ordering::Greater))
+        .collect::<Vec<_>>();
+    let has_more = select_page(&mut groups, limit, compare_groups);
+    let next_cursor = has_more.then(|| {
+        let last = groups.last().expect("non-empty metadata page");
+        encode_cursor(Cursor::Metadata(meta_cursor(last)))
+    });
+    SearchMetaPage {
+        items: groups.into_iter().map(Group::into_public).collect(),
+        next_cursor,
+    }
+}
+
 fn page_entries(mut entries: Vec<EntryCandidate>, after: Option<&EntryCursor>, limit: usize) -> SearchEntryPage {
     if let Some(cursor) = after {
         entries.retain(|entry| compare_entry_cursor(entry, cursor) == Ordering::Greater);
     }
 
-    let has_more = entries.len() > limit;
-    if has_more {
-        entries.select_nth_unstable_by(limit, compare_entries);
-        entries.truncate(limit);
-    }
-    entries.sort_unstable_by(compare_entries);
-
+    let has_more = select_page(&mut entries, limit, compare_entries);
     let next_cursor = has_more.then(|| {
         let last = entries.last().expect("non-empty entry page");
         encode_cursor(Cursor::Entry(entry_cursor(last)))
@@ -684,38 +692,39 @@ mod tests {
     use mongodb::bson::oid::ObjectId;
 
     use super::{
-        Cursor, EntryCandidate, MetaCursor, better, decode_entry_cursor, decode_meta_cursor, encode_cursor,
-        page_entries,
+        Cursor, EntryCandidate, Group, MetaCursor, PAGE_PREVIEW_LIMIT, SUGGESTION_PREVIEW_LIMIT, better,
+        compare_entries, decode_entry_cursor, decode_meta_cursor, encode_cursor, page_entries, page_groups,
     };
-    use crate::search::text::{Query, match_alias, match_entry};
+    use crate::search::text::{Query, match_alias, match_entry, match_meta};
 
-    #[test]
-    fn pages_tied_entries_by_id_without_repeating_the_cursor() {
+    fn episode(query: &Query, id: ObjectId, title: &str, day: u8) -> EntryCandidate {
         let inner = serde_json::from_value(serde_json::json!({
             "sourcer": "feed",
             "guid": "episode-1",
-            "title": "Frieren",
+            "title": title,
             "torrent": "https://example.invalid/episode-1.torrent",
             "info_hash": "release-1",
-            "torrent_name": "Frieren",
+            "torrent_name": title,
             "size": 1,
             "mime_type": "application/x-bittorrent",
-            "pub_date": "2024-01-01T00:00:00Z",
+            "pub_date": format!("2024-01-{day:02}T00:00:00Z"),
             "elements": {}
         }))
         .unwrap();
-        let matched = match_entry(&Query::new("frieren").unwrap(), &inner);
+        EntryCandidate {
+            matched: match_entry(query, &inner),
+            entry: WithId { id, inner },
+        }
+    }
+
+    #[test]
+    fn pages_tied_entries_by_id_without_repeating_the_cursor() {
+        let query = Query::new("frieren").unwrap();
         let [a, b, c, d] = [1, 2, 3, 4].map(|n| ObjectId::from_bytes([n; 12]));
         let entries = || {
             [d, b, c, a]
                 .into_iter()
-                .map(|id| EntryCandidate {
-                    entry: WithId {
-                        id,
-                        inner: inner.clone(),
-                    },
-                    matched: matched.clone(),
-                })
+                .map(|id| episode(&query, id, "Frieren", 1))
                 .collect()
         };
 
@@ -727,6 +736,82 @@ mod tests {
         let last = page_entries(entries(), Some(&cursor), 2);
         assert!(last.items.iter().map(|hit| hit.entry.id).eq([c, d]));
         assert!(last.next_cursor.is_none());
+    }
+
+    #[test]
+    fn pages_groups_by_best_match_with_bounded_previews() {
+        let query = Query::new("frieren").unwrap();
+        let id = |n| ObjectId::from_bytes([n; 12]);
+        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(id);
+        let group = |id, latest, title: &str| {
+            let inner = serde_json::from_value(serde_json::json!({
+                "title": title, "title_translate": {}, "type": "tv", "lang": "ja", "official_site": "", "sites": []
+            }))
+            .unwrap();
+            Group {
+                direct: match_meta(&query, &inner),
+                meta: WithId { id, inner },
+                preview: Vec::new(),
+                matching_entry_count: 0,
+                latest,
+            }
+        };
+        let episodes = || {
+            [
+                (7, "Frieren 7", 2),
+                (1, "Frieren 1", 1),
+                (5, "Frieren 5", 2),
+                (4, "Frieren 4", 2),
+                (6, "Frieren", 1),
+                (2, "More Frieren", 3),
+            ]
+            .map(|(n, title, day)| episode(&query, id(n), title, day))
+        };
+        let mut expected = episodes();
+        expected.sort_by(compare_entries);
+
+        for limit in [SUGGESTION_PREVIEW_LIMIT, PAGE_PREVIEW_LIMIT] {
+            let groups = || {
+                let mut alias = group(d, 5, "Other");
+                alias.direct = match_alias(&query, "Frieren");
+                let mut groups = [
+                    group(c, 20, "C"),
+                    group(a, 10, "A"),
+                    alias,
+                    group(b, 20, "Frieren Beyond"),
+                ];
+                for group in &mut groups {
+                    for entry in episodes() {
+                        group.add_entry(entry, limit);
+                    }
+                }
+                groups.into_iter().chain([group(e, 0, "Frieren")])
+            };
+
+            let first = page_groups(groups(), None, 3);
+            assert!(first.items.iter().map(|group| group.meta.id).eq([e, d, b]));
+            assert_eq!(first.items[0].matching_entry_count, 0);
+            assert_eq!(first.items[1].matched_by.as_ref().unwrap().text, "Frieren");
+            assert_eq!(first.items[2].matched_by.as_ref().unwrap().text, "Frieren Beyond");
+            let cursor = decode_meta_cursor(first.next_cursor.as_deref().unwrap()).unwrap();
+            assert_eq!(cursor, MetaCursor {
+                rank: expected[0].matched.as_ref().unwrap().rank,
+                latest: 20,
+                id: b,
+            });
+
+            let last = page_groups(groups(), Some(&cursor), 3);
+            assert!(last.items.iter().map(|group| group.meta.id).eq([c, a]));
+            assert!(last.next_cursor.is_none());
+            for group in first.items[1..].iter().chain(&last.items) {
+                assert_eq!(group.matching_entry_count, expected.len() as u64);
+                assert_eq!(group.entries.len(), limit);
+                for (hit, entry) in group.entries.iter().zip(&expected) {
+                    assert_eq!(hit.entry.id, entry.entry.id);
+                    assert_eq!(hit.matched_by.as_ref(), entry.matched.as_ref().map(|m| &m.matched));
+                }
+            }
+        }
     }
 
     #[test]
