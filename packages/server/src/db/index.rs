@@ -60,11 +60,13 @@ macro_rules! impl_resource {
                 fn indexes() -> impl IntoIterator<Item = mongodb::IndexModel> {
                     [
                         $(
+                            // Match the cursor order in both directions. Keep a distinct name
+                            // so this can coexist with the old single-field index on upgrade.
                             ::mongodb::IndexModel::builder()
-                                .keys(mongodb::bson::doc! { stringify!($sort): 1 })
+                                .keys(mongodb::bson::doc! { stringify!($sort): 1, "_id": 1 })
                                 .options(
                                     mongodb::options::IndexOptions::builder()
-                                        .name(concat!(stringify!($sort), "_index").to_owned())
+                                        .name(concat!(stringify!($sort), "_id_index").to_owned())
                                         .build(),
                                 )
                                 .build(),
