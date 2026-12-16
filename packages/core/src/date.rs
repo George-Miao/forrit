@@ -20,7 +20,17 @@ impl DateExt for iso8601::Date {
         match *self {
             Self::YMD { year, month, .. } => YearMonth::new(year, month as _),
             Self::Week { year, ww, d } => {
-                chrono::NaiveDate::from_isoywd_opt(year, ww, Weekday::try_from(d as u8).expect("Invalid day of week"))
+                let weekday = match d {
+                    1 => Weekday::Mon,
+                    2 => Weekday::Tue,
+                    3 => Weekday::Wed,
+                    4 => Weekday::Thu,
+                    5 => Weekday::Fri,
+                    6 => Weekday::Sat,
+                    7 => Weekday::Sun,
+                    _ => panic!("Invalid ISO weekday"),
+                };
+                NaiveDate::from_isoywd_opt(year, ww, weekday)
                     .expect("Invalid ISO week date")
                     .into()
             }
@@ -154,5 +164,22 @@ impl Season {
             Self::Fall => NaiveDate::from_ymd_opt(year, 10, 1),
         }
         .expect("Invalid year")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DateExt, YearMonth};
+
+    #[test]
+    fn iso_week_dates_use_calendar_year_and_month() {
+        assert_eq!(
+            iso8601::date("2019-W01-1").unwrap().yearmonth(),
+            YearMonth::new(2018, 12)
+        );
+        assert_eq!(
+            iso8601::date("2020-W09-7").unwrap().yearmonth(),
+            YearMonth::new(2020, 3)
+        );
     }
 }
