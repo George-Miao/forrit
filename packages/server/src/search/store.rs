@@ -177,7 +177,7 @@ impl Search {
                 entry_candidate_filter(&query),
             ],
         };
-        let mut entries = find_all(&self.entry, filter)
+        let entries = find_all(&self.entry, filter)
             .await?
             .into_iter()
             .filter_map(|entry| {
@@ -188,7 +188,6 @@ impl Search {
                 })
             })
             .collect::<Vec<_>>();
-        entries.sort_by(compare_entries);
         Ok(page_entries(entries, cursor.as_ref(), PAGE_LIMIT))
     }
 
@@ -277,7 +276,6 @@ impl Search {
             group.entries.sort_by(compare_entries);
         }
         groups.sort_by(compare_groups);
-        unmatched.sort_by(compare_entries);
 
         let metadata = if let Some(Page { after, limit }) = meta_page {
             let mut page = groups
@@ -458,18 +456,24 @@ fn better(current: Option<RankedMatch>, candidate: RankedMatch) -> Option<Ranked
     }
 }
 
-fn page_entries(entries: Vec<EntryCandidate>, after: Option<&EntryCursor>, limit: usize) -> SearchEntryPage {
-    let mut page = entries
-        .into_iter()
-        .filter(|entry| after.is_none_or(|cursor| compare_entry_cursor(entry, cursor) == Ordering::Greater))
-        .take(limit + 1)
-        .collect::<Vec<_>>();
-    let next_cursor = (page.len() > limit).then(|| {
-        page.truncate(limit);
-        encode_cursor(Cursor::Entry(entry_cursor(page.last().expect("non-empty entry page"))))
+fn page_entries(mut entries: Vec<EntryCandidate>, after: Option<&EntryCursor>, limit: usize) -> SearchEntryPage {
+    if let Some(cursor) = after {
+        entries.retain(|entry| compare_entry_cursor(entry, cursor) == Ordering::Greater);
+    }
+
+    let has_more = entries.len() > limit;
+    if has_more {
+        entries.select_nth_unstable_by(limit, compare_entries);
+        entries.truncate(limit);
+    }
+    entries.sort_unstable_by(compare_entries);
+
+    let next_cursor = has_more.then(|| {
+        let last = entries.last().expect("non-empty entry page");
+        encode_cursor(Cursor::Entry(entry_cursor(last)))
     });
     SearchEntryPage {
-        items: page.into_iter().map(EntryCandidate::into_public).collect(),
+        items: entries.into_iter().map(EntryCandidate::into_public).collect(),
         next_cursor,
     }
 }
@@ -676,10 +680,54 @@ impl Storage<Alias, BsonAlias> {
 
 #[cfg(test)]
 mod tests {
+    use forrit_core::model::WithId;
     use mongodb::bson::oid::ObjectId;
 
-    use super::{Cursor, MetaCursor, better, decode_entry_cursor, decode_meta_cursor, encode_cursor};
-    use crate::search::text::{Query, match_alias};
+    use super::{
+        Cursor, EntryCandidate, MetaCursor, better, decode_entry_cursor, decode_meta_cursor, encode_cursor,
+        page_entries,
+    };
+    use crate::search::text::{Query, match_alias, match_entry};
+
+    #[test]
+    fn pages_tied_entries_by_id_without_repeating_the_cursor() {
+        let inner = serde_json::from_value(serde_json::json!({
+            "sourcer": "feed",
+            "guid": "episode-1",
+            "title": "Frieren",
+            "torrent": "https://example.invalid/episode-1.torrent",
+            "info_hash": "release-1",
+            "torrent_name": "Frieren",
+            "size": 1,
+            "mime_type": "application/x-bittorrent",
+            "pub_date": "2024-01-01T00:00:00Z",
+            "elements": {}
+        }))
+        .unwrap();
+        let matched = match_entry(&Query::new("frieren").unwrap(), &inner);
+        let [a, b, c, d] = [1, 2, 3, 4].map(|n| ObjectId::from_bytes([n; 12]));
+        let entries = || {
+            [d, b, c, a]
+                .into_iter()
+                .map(|id| EntryCandidate {
+                    entry: WithId {
+                        id,
+                        inner: inner.clone(),
+                    },
+                    matched: matched.clone(),
+                })
+                .collect()
+        };
+
+        let first = page_entries(entries(), None, 2);
+        assert!(first.items.iter().map(|hit| hit.entry.id).eq([a, b]));
+        let cursor = decode_entry_cursor(first.next_cursor.as_deref().unwrap()).unwrap();
+        assert_eq!(cursor.id, b);
+
+        let last = page_entries(entries(), Some(&cursor), 2);
+        assert!(last.items.iter().map(|hit| hit.entry.id).eq([c, d]));
+        assert!(last.next_cursor.is_none());
+    }
 
     #[test]
     fn picks_a_stable_alias_when_ranks_are_equal() {
