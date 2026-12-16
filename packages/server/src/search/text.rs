@@ -272,16 +272,11 @@ fn match_text(query: &Query, field: MatchField, source: &str) -> Option<RankedMa
             query.normalized.clone(),
         ])
     } else {
-        let positions = query
-            .terms
-            .iter()
-            .map(|term| normalized.find(term))
-            .collect::<Option<Vec<_>>>()?;
-        let position = positions
-            .into_iter()
-            .map(|position| normalized[..position].chars().count())
-            .min()
-            .unwrap_or(0);
+        let mut first = normalized.len();
+        for term in &query.terms {
+            first = first.min(normalized.find(term)?);
+        }
+        let position = normalized[..first].chars().count();
         (MatchKind::Terms, position, query.terms.clone())
     };
 
@@ -394,8 +389,10 @@ mod tests {
     #[test]
     fn reports_every_term_for_highlighting() {
         let query = Query::new("beyond frieren").unwrap();
-        let matched = match_text(&query, MatchField::MetaTitle, "Frieren: Beyond Journey's End").unwrap();
+        let matched = match_text(&query, MatchField::MetaTitle, "葬送の Frieren: Beyond Journey's End").unwrap();
         assert_eq!(matched.matched.kind, MatchKind::Terms);
         assert_eq!(matched.matched.fragments, ["beyond", "frieren"]);
+        assert_eq!(matched.rank.position, 4);
+        assert!(match_text(&query, MatchField::MetaTitle, "Beyond").is_none());
     }
 }
