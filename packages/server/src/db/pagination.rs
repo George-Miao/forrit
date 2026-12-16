@@ -29,9 +29,22 @@ pub(super) async fn find_paginated<T>(
 where
     T: DeserializeOwned + Send + Sync,
 {
+    let cursor = param
+        .cursor
+        .map(|cursor| decode_cursor(&cursor, date_field))
+        .transpose()?;
+
+    // MongoDB treats a zero limit as unlimited.
+    if param.per_page == 0 {
+        return Ok(ListResult {
+            total_count: collection.count_documents(filter).await?,
+            page_info: PageInfo::default(),
+            items: Vec::new(),
+        });
+    }
+
     let mut backwards = false;
-    let query = if let Some(cursor) = param.cursor {
-        let cursor = decode_cursor(&cursor, date_field)?;
+    let query = if let Some(cursor) = cursor {
         backwards = matches!(param.direction, Direction::Backwards);
         cursor.filter(filter.clone(), date_field, backwards)
     } else {
@@ -159,7 +172,7 @@ mod tests {
         bson::{DateTime, Document, doc, oid::ObjectId},
     };
 
-    use super::{decode_cursor, find_paginated};
+    use super::{PaginationError, decode_cursor, find_paginated};
 
     #[test]
     fn accepts_existing_cursor_encoding() {
@@ -191,15 +204,15 @@ mod tests {
             ])
             .await
             .unwrap();
-        let page = |direction, cursor| {
+        let page = |per_page, direction, cursor| {
             find_paginated(&collection, doc! { "group": "keep" }, Some("date"), ListParam {
-                per_page: 2,
+                per_page,
                 direction,
                 cursor,
             })
         };
 
-        let first = page(Direction::Forward, None).await.unwrap();
+        let first = page(2, Direction::Forward, None).await.unwrap();
         assert_eq!(first.total_count, 4);
         assert_eq!(
             first
@@ -214,7 +227,17 @@ mod tests {
             panic!("missing forward cursor")
         };
 
-        let next = page(Direction::Forward, Some(end)).await.unwrap();
+        let empty = page(0, Direction::Forward, Some(end.clone())).await.unwrap();
+        assert_eq!(empty.total_count, 4);
+        assert!(empty.items.is_empty());
+        assert!(empty.page_info.start_cursor.is_none() && empty.page_info.end_cursor.is_none());
+        assert!(!empty.page_info.has_previous_page && !empty.page_info.has_next_page);
+        assert!(matches!(
+            page(0, Direction::Forward, Some("!".into())).await,
+            Err(PaginationError::InvalidCursor)
+        ));
+
+        let next = page(2, Direction::Forward, Some(end)).await.unwrap();
         assert_eq!(next.total_count, 4);
         assert_eq!(
             next.items
@@ -228,7 +251,7 @@ mod tests {
             panic!("missing backward cursor")
         };
 
-        let previous = page(Direction::Backwards, Some(start)).await.unwrap();
+        let previous = page(2, Direction::Backwards, Some(start)).await.unwrap();
         assert_eq!(previous.items, first.items);
         collection.drop().await.unwrap();
     }
