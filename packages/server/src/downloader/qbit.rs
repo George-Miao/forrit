@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
@@ -8,22 +9,19 @@ use std::{
 use backon::Retryable;
 use camino::Utf8PathBuf;
 use forrit_config::QbittorrentConfig;
-use forrit_core::{
-    IntoStream,
-    model::{DownloadState, WithId},
-};
+use forrit_core::{IntoStream, model::DownloadState};
 use futures::{StreamExt, future::try_join_all};
 use mongodb::bson::oid::ObjectId;
 use qbit_rs::{
     Qbit,
-    model::{AddTorrentArg, Credential, GetTorrentListArg, Torrent, TorrentSource},
+    model::{AddTorrentArg, Credential, GetTorrentListArg, State as TorrentState, SyncData, Torrent, TorrentSource},
 };
 use ractor::{Actor, ActorProcessingErr, ActorRef, concurrency::JoinHandle};
 use tap::Pipe;
 use tracing::{debug, info, warn};
 
 use crate::{
-    downloader::{DownloadManager, Job, Message},
+    downloader::{DownloadManager, Jobs, Message},
     util::{normalize_title, retry_backoff, timestamp},
 };
 
@@ -44,27 +42,172 @@ impl QbitActor {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct ActiveDownload {
-    id: ObjectId,
+fn normalize_hash(mut hash: String) -> String {
+    hash.make_ascii_lowercase();
+    if hash.trim().len() != hash.len() {
+        return hash.trim().to_owned();
+    }
+    hash
 }
 
-impl ActiveDownload {
-    fn new(id: ObjectId) -> Self {
-        Self { id }
+enum Identity {
+    Hash(String),
+    LegacyName(String),
+}
+
+fn entry_hash(hash: Option<String>) -> Option<String> {
+    hash.map(normalize_hash)
+        .filter(|hash| hash.bytes().any(|byte| byte != b'0'))
+}
+
+#[derive(Default)]
+struct SyncedTorrent {
+    name: Option<String>,
+    state: Option<TorrentState>,
+    v1: Option<String>,
+    v2: Option<String>,
+}
+
+impl SyncedTorrent {
+    fn merge(&mut self, torrent: Torrent) {
+        if torrent.name.is_some() {
+            self.name = torrent.name;
+        }
+        if torrent.state.is_some() {
+            self.state = torrent.state;
+        }
+        if torrent.infohash_v1.is_some() {
+            self.v1 = entry_hash(torrent.infohash_v1);
+        }
+        if torrent.infohash_v2.is_some() {
+            self.v2 = entry_hash(torrent.infohash_v2);
+        }
     }
 }
 
-fn missing_downloads(
-    qb_torrents: &HashMap<String, String>,
-    downloading: &HashMap<String, ActiveDownload>,
-) -> Vec<ObjectId> {
-    let present: HashSet<_> = qb_torrents.values().collect();
-    downloading
-        .iter()
-        .filter(|(name, _)| !present.contains(name))
-        .map(|(_, active)| active.id)
-        .collect()
+// The sync key is normally the v1 hash. Only build secondary indexes when
+// needed, and never infer a v2 hash from a SHA-1 digest or prefix.
+struct Snapshot<'a> {
+    torrents: &'a HashMap<String, SyncedTorrent>,
+    aliases: OnceCell<HashMap<&'a str, &'a SyncedTorrent>>,
+    names: OnceCell<HashMap<&'a str, Option<&'a str>>>,
+}
+
+impl<'a> Snapshot<'a> {
+    fn new(torrents: &'a HashMap<String, SyncedTorrent>) -> Self {
+        Self {
+            torrents,
+            aliases: OnceCell::new(),
+            names: OnceCell::new(),
+        }
+    }
+
+    fn get(&self, hash: &str) -> Option<&SyncedTorrent> {
+        if let Some(torrent) = self.torrents.get(hash) {
+            return Some(torrent);
+        }
+        let aliases = self.aliases.get_or_init(|| {
+            let mut aliases = HashMap::new();
+            for (key, torrent) in self.torrents {
+                for alias in [&torrent.v1, &torrent.v2].into_iter().flatten() {
+                    if alias != key {
+                        aliases.insert(alias.as_str(), torrent);
+                    }
+                }
+            }
+            aliases
+        });
+        aliases.get(hash).copied()
+    }
+
+    fn names(&self) -> &HashMap<&'a str, Option<&'a str>> {
+        self.names.get_or_init(|| {
+            let mut names = HashMap::new();
+            for (hash, torrent) in self.torrents {
+                if let Some(name) = torrent.name.as_deref() {
+                    names
+                        .entry(name)
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(Some(hash.as_str()));
+                }
+            }
+            names
+        })
+    }
+
+    fn should_submit(&self, hash: Option<&str>, submitted: &mut HashSet<String>) -> bool {
+        let Some(hash) = hash else { return true };
+        if submitted.contains(hash) || self.get(hash).is_some() {
+            return false;
+        }
+        submitted.insert(hash.to_owned())
+    }
+}
+
+#[derive(Default)]
+struct Downloads {
+    // Neither a display name nor a torrent hash uniquely identifies a job.
+    jobs: HashMap<ObjectId, Identity>,
+    torrents: HashMap<String, SyncedTorrent>,
+
+    // Separate add messages can arrive before the next sync acknowledges them.
+    submitted: HashSet<String>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Changes {
+    finished: Vec<ObjectId>,
+    failed: Vec<ObjectId>,
+    missing: Vec<ObjectId>,
+}
+
+impl Downloads {
+    fn update(&mut self, data: SyncData) {
+        self.submitted.clear();
+        if data.full_update == Some(true) {
+            self.torrents.clear();
+        }
+        for hash in data.torrents_removed.into_iter().flatten() {
+            self.torrents.remove(&normalize_hash(hash));
+        }
+        for (hash, torrent) in data.torrents.into_iter().flatten() {
+            self.torrents.entry(normalize_hash(hash)).or_default().merge(torrent);
+        }
+    }
+
+    fn changes(&mut self) -> Changes {
+        let snapshot = Snapshot::new(&self.torrents);
+        let mut changes = Changes::default();
+        self.jobs.retain(|&id, identity| {
+            let torrent = match identity {
+                Identity::Hash(hash) => snapshot.get(hash),
+                // Bind a legacy job once. An ambiguous name proves neither
+                // completion nor absence, so leave the job alone.
+                Identity::LegacyName(name) => match snapshot.names().get(name.as_str()) {
+                    Some(Some(hash)) => {
+                        *identity = Identity::Hash((*hash).to_owned());
+                        snapshot.get(hash)
+                    }
+                    Some(None) => return true,
+                    None => None,
+                },
+            };
+
+            use TorrentState::*;
+            match torrent {
+                None => changes.missing.push(id),
+                Some(torrent) => match torrent.state {
+                    Some(Error | MissingFiles) => changes.failed.push(id),
+                    Some(Uploading | PausedUP | QueuedUP | StalledUP | CheckingUP | ForcedUP) => {
+                        changes.finished.push(id);
+                    }
+                    _ => return true,
+                },
+            }
+            false
+        });
+        changes
+    }
 }
 
 async fn default_save_path(qbit: &Qbit) -> Result<Utf8PathBuf, qbit_rs::Error> {
@@ -79,10 +222,7 @@ async fn default_save_path(qbit: &Qbit) -> Result<Utf8PathBuf, qbit_rs::Error> {
 
 pub struct State {
     check_id: i64,
-    /// Map of torrent hash to name given by qbit
-    qb_torrents: HashMap<String, String>,
-    /// Map of name to download job spawned by us
-    downloading: HashMap<String, ActiveDownload>,
+    downloads: Downloads,
     savepath: Utf8PathBuf,
     rename_job: Option<JoinHandle<()>>,
     check_job: JoinHandle<()>,
@@ -112,8 +252,7 @@ impl Actor for QbitActor {
 
         Ok(State {
             check_id: 0,
-            qb_torrents: HashMap::new(),
-            downloading: HashMap::new(),
+            downloads: Downloads::default(),
             savepath,
             rename_job,
             check_job,
@@ -121,15 +260,7 @@ impl Actor for QbitActor {
     }
 
     async fn post_start(&self, _: ActorRef<Message>, state: &mut Self::State) -> Result<(), ActorProcessingErr> {
-        for job in self.manager.pending_jobs().await? {
-            self.download(job, state).await?;
-        }
-
-        for job in self.manager.downloading_jobs().await? {
-            state.downloading.insert(job.inner.name, ActiveDownload::new(job.id));
-        }
-
-        Ok(())
+        self.load_jobs(Jobs::Startup, state).await
     }
 
     async fn handle(
@@ -139,14 +270,7 @@ impl Actor for QbitActor {
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         match msg {
-            Message::NewDownloadAdded(id) => {
-                let job = self.load_job(id).await?;
-                if let Some(job) = job {
-                    self.download(job, state).await?;
-                } else {
-                    warn!(%id, "Job not found");
-                };
-            }
+            Message::NewDownloadAdded(id) => self.load_jobs(Jobs::New(id), state).await?,
             Message::Rename => self.rename().await,
             Message::Check => self.check(state).await?,
         }
@@ -164,17 +288,42 @@ impl Actor for QbitActor {
 }
 
 impl QbitActor {
-    async fn download(&self, job: WithId<Job>, state: &mut State) -> Result<(), ActorProcessingErr> {
-        let (id, job) = job.split();
-        let Some(prepared) = self.manager.prepare(job).await? else {
-            self.manager.update_state(id, DownloadState::Failed).await?;
-            return Ok(());
-        };
+    async fn load_jobs(&self, query: Jobs, state: &mut State) -> Result<(), ActorProcessingErr> {
+        let startup = matches!(query, Jobs::Startup);
+        let jobs = self.manager.load_jobs(query).await?;
+        // A pending job may already exist in qBittorrent after a restart.
+        if state.check_id == 0 && jobs.iter().any(|job| job.download.state == DownloadState::Pending) {
+            self.refresh(state).await?;
+        }
+        let snapshot = Snapshot::new(&state.downloads.torrents);
+        for job in jobs {
+            let (id, job) = job.split();
+            let Some(mut entry) = job.entry else {
+                warn!(%id, "Entry not found for download job");
+                self.manager.update_state(&[id], DownloadState::Failed).await?;
+                continue;
+            };
+            let hash = entry_hash(entry.info_hash.take());
+            let pending = job.download.state == DownloadState::Pending;
+            if (!startup || pending) && snapshot.should_submit(hash.as_deref(), &mut state.downloads.submitted) {
+                if !pending {
+                    warn!(%id, "Download is missing from qBittorrent, resubmitting");
+                }
+                let prepared = entry.prepare(&job.download).await;
+                let path = state.savepath.join(prepared.path);
+                self.add_torrent(id, prepared.torrent, path).await?;
+            }
+            if pending {
+                self.manager.update_state(&[id], DownloadState::Downloading).await?;
+            }
+            let identity = hash.map_or(Identity::LegacyName(job.download.name), Identity::Hash);
+            state.downloads.jobs.insert(id, identity);
+        }
+        Ok(())
+    }
 
-        let url = prepared.entry.inner.base.torrent;
-        let path = state.savepath.join(prepared.path);
-
-        let res = (|| {
+    async fn add_torrent(&self, id: ObjectId, url: url::Url, path: Utf8PathBuf) -> Result<(), qbit_rs::Error> {
+        (|| {
             let arg = AddTorrentArg::builder()
                 .source(TorrentSource::Urls {
                     urls: vec![url.clone()].into(),
@@ -187,28 +336,10 @@ impl QbitActor {
         .notify(|error, delay| {
             warn!(%error, ?delay, %id, "Failed to add torrent, retrying");
         })
-        .await;
-
-        res?;
-        self.manager.update_state(id, DownloadState::Downloading).await?;
-        state
-            .downloading
-            .insert(prepared.download.name, ActiveDownload::new(id));
-
-        Ok(())
+        .await
     }
 
-    async fn load_job(&self, id: ObjectId) -> Result<Option<WithId<Job>>, ActorProcessingErr> {
-        (|| self.manager.jobs.get_one(id))
-            .retry(retry_backoff())
-            .notify(|error, delay| {
-                warn!(%error, ?delay, %id, "Failed to load download job, retrying");
-            })
-            .await
-            .map_err(Into::into)
-    }
-
-    async fn check(&self, state: &mut State) -> Result<(), ActorProcessingErr> {
+    async fn refresh(&self, state: &mut State) -> Result<(), qbit_rs::Error> {
         let check_id = state.check_id;
         let maindata = (|| self.qbit.sync(check_id))
             .retry(retry_backoff())
@@ -217,50 +348,21 @@ impl QbitActor {
             })
             .await?;
         state.check_id = maindata.rid;
-        if maindata.full_update == Some(true) {
-            state.qb_torrents.clear();
-        }
+        state.downloads.update(maindata);
+        Ok(())
+    }
 
-        for hash in maindata.torrents_removed.into_iter().flatten() {
-            state.qb_torrents.remove(&hash);
-        }
-
-        let iter = maindata.torrents.into_iter().flat_map(|x| x.into_iter());
-
-        for (hash, torrent) in iter {
-            let name: &String = if let Some(name) = torrent.name {
-                state.qb_torrents.entry(hash).insert_entry(name).into_mut()
-            } else if let Some(name) = state.qb_torrents.get(&hash) {
-                name
-            } else {
-                continue;
-            };
-            let Some(active) = state.downloading.get(name) else {
-                continue;
-            };
-
-            use qbit_rs::model::State::*;
-            let terminal = match torrent.state {
-                Some(Error | MissingFiles) => DownloadState::Failed,
-                Some(Uploading | PausedUP | QueuedUP | StalledUP | CheckingUP | ForcedUP) => DownloadState::Finished,
-                _ => continue,
-            };
-            self.manager.update_state(active.id, terminal).await?;
-            state.downloading.remove(name);
-        }
-
-        for id in missing_downloads(&state.qb_torrents, &state.downloading) {
-            let Some(job) = self.load_job(id).await? else {
-                warn!(%id, "Downloading job no longer exists");
-                state.downloading.retain(|_, active| active.id != id);
-                continue;
-            };
-            if job.state != DownloadState::Downloading {
-                state.downloading.retain(|_, active| active.id != id);
-                continue;
-            }
-            warn!(%id, "Download is missing from qBittorrent, resubmitting");
-            self.download(job, state).await?;
+    async fn check(&self, state: &mut State) -> Result<(), ActorProcessingErr> {
+        self.refresh(state).await?;
+        let changes = state.downloads.changes();
+        self.manager
+            .update_state(&changes.finished, DownloadState::Finished)
+            .await?;
+        self.manager
+            .update_state(&changes.failed, DownloadState::Failed)
+            .await?;
+        if !changes.missing.is_empty() {
+            self.load_jobs(Jobs::Missing(changes.missing), state).await?;
         }
 
         Ok(())
@@ -330,18 +432,19 @@ impl QbitActor {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::{collections::HashSet, time::Duration};
 
     use camino::Utf8PathBuf;
     use mongodb::bson::oid::ObjectId;
     use qbit_rs::{Qbit, model::Credential};
+    use serde_json::{from_value, json};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
     use url::Url;
 
-    use super::{ActiveDownload, default_save_path, missing_downloads};
+    use super::{Changes, Downloads, Identity, Snapshot, default_save_path, entry_hash};
 
     async fn respond(listener: &TcpListener, status: &str, header: Option<&str>, body: &str) -> String {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -417,17 +520,163 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[test]
-    fn identifies_downloading_jobs_missing_from_qbittorrent() {
-        let present = ObjectId::new();
-        let missing = ObjectId::new();
-        let qb_torrents = HashMap::from([("hash".to_owned(), "present".to_owned())]);
-        let downloading = HashMap::from([
-            ("present".to_owned(), ActiveDownload::new(present)),
-            ("missing".to_owned(), ActiveDownload::new(missing)),
-        ]);
+    const A: &str = "abcdef0123456789abcdef0123456789abcdef01";
+    const B: &str = "1234567890abcdef1234567890abcdef12345678";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
-        assert_eq!(missing_downloads(&qb_torrents, &downloading), vec![missing]);
+    impl Downloads {
+        fn track(&mut self, hash: Option<&str>, name: &str) -> ObjectId {
+            let id = ObjectId::new();
+            let hash = entry_hash(hash.map(str::to_owned));
+            self.jobs.insert(
+                id,
+                hash.map_or_else(|| Identity::LegacyName(name.into()), Identity::Hash),
+            );
+            id
+        }
+
+        fn apply(&mut self, data: serde_json::Value) -> Changes {
+            self.update(from_value(data).unwrap());
+            self.changes()
+        }
+    }
+
+    #[test]
+    fn same_name_and_duplicate_hash_jobs_follow_their_own_torrents() {
+        let mut downloads = Downloads::default();
+        let a = downloads.track(Some(A), "episode");
+        let duplicate = downloads.track(Some(&A.to_ascii_uppercase()), "other title");
+        let b = downloads.track(Some(B), "episode");
+        let missing = downloads.track(Some(C), "episode");
+
+        let changes = downloads.apply(json!({
+            "rid": 1, "full_update": true,
+            "torrents": {
+                (A): {"name": "renamed", "state": "uploading"},
+                (B): {"name": "episode", "state": "error"}
+            }
+        }));
+        assert_eq!(HashSet::from_iter(changes.finished), HashSet::from([a, duplicate]));
+        assert_eq!(changes.failed, [b]);
+        assert_eq!(changes.missing, [missing]);
+        assert_eq!(downloads.apply(json!({"rid": 2})), Changes::default());
+    }
+
+    #[test]
+    fn a_rename_and_nameless_deltas_keep_the_hash_present_until_removed() {
+        let mut downloads = Downloads::default();
+        let a = downloads.track(Some(A), "episode");
+        let b = downloads.track(Some(B), "episode");
+
+        for data in [
+            json!({"rid": 1, "full_update": true, "torrents": {
+                (A.to_ascii_uppercase()): {"name": "episode", "state": "downloading"},
+                (B): {"state": "downloading"}
+            }}),
+            json!({"rid": 2, "torrents": {(A): {"name": "renamed"}}}),
+            json!({"rid": 3, "torrents": {(C): {"name": "episode", "state": "uploading"}}}),
+        ] {
+            assert_eq!(downloads.apply(data), Changes::default());
+        }
+
+        let changes = downloads.apply(json!({
+            "rid": 4, "torrents_removed": [A.to_ascii_uppercase()],
+            "torrents": {(B): {"state": "missingFiles"}}
+        }));
+        assert_eq!(changes.missing, [a]);
+        assert_eq!(changes.failed, [b]);
+        assert!(changes.finished.is_empty());
+    }
+
+    #[test]
+    fn a_full_reset_discards_old_hashes_and_preserves_cached_completion_for_new_jobs() {
+        let mut downloads = Downloads::default();
+        let a = downloads.track(Some(A), "same");
+        assert_eq!(
+            downloads.apply(json!({"rid": 1, "torrents": {(A): {"name": "same"}}})),
+            Changes::default()
+        );
+        let reset = downloads.apply(json!({
+            "rid": 2, "full_update": true, "torrents": {(B): {"name": "same", "state": "stalledUP"}}
+        }));
+        assert_eq!(reset.missing, [a]);
+        assert!(reset.finished.is_empty());
+
+        let b = downloads.track(Some(B), "old title");
+        assert_eq!(downloads.apply(json!({"rid": 3})).finished, [b]);
+    }
+
+    #[test]
+    fn legacy_names_bind_only_to_an_unambiguous_hash_and_follow_renames() {
+        let mut downloads = Downloads::default();
+        let first = downloads.track(None, "episode");
+        let second = downloads.track(Some(" "), "episode");
+        let placeholder = downloads.track(Some(&"0".repeat(40)), "episode");
+        assert_eq!(
+            downloads.apply(json!({"rid": 1, "torrents": {
+                (A): {"name": "episode", "state": "error"},
+                (B): {"name": "episode", "state": "downloading"}
+            }})),
+            Changes::default()
+        );
+        assert_eq!(
+            downloads.apply(json!({"rid": 2, "torrents_removed": [A]})),
+            Changes::default()
+        );
+        let changes = downloads.apply(json!({
+            "rid": 3, "torrents": {
+                (A): {"name": "episode", "state": "error"},
+                (B): {"name": "renamed", "state": "uploading"}
+            }
+        }));
+        assert_eq!(
+            HashSet::from_iter(changes.finished),
+            HashSet::from([first, second, placeholder])
+        );
+        assert!(changes.failed.is_empty());
+    }
+
+    #[test]
+    fn repeated_adds_wait_for_sync_and_only_missing_hashes_are_retried() {
+        let mut downloads = Downloads::default();
+        let a = downloads.track(Some(A), "episode");
+        let duplicate = downloads.track(Some(A), "episode");
+        downloads.track(Some(B), "episode");
+
+        for (hash, submit) in [(A, true), (A, false), (B, true)] {
+            let snapshot = Snapshot::new(&downloads.torrents);
+            assert_eq!(snapshot.should_submit(Some(hash), &mut downloads.submitted), submit);
+        }
+
+        let changes = downloads.apply(json!({"rid": 1, "torrents": {(B): {"name": "episode"}}}));
+        assert_eq!(HashSet::from_iter(changes.missing), HashSet::from([a, duplicate]));
+        let snapshot = Snapshot::new(&downloads.torrents);
+        assert!(snapshot.should_submit(Some(A), &mut downloads.submitted));
+        assert!(!snapshot.should_submit(Some(B), &mut downloads.submitted));
+    }
+
+    #[test]
+    fn explicit_v2_identity_survives_partial_updates_and_removal() {
+        let mut downloads = Downloads::default();
+        let v2 = format!("{A}abcdef0123456789abcdef01");
+        let id = downloads.track(Some(&v2), "episode");
+        assert_eq!(
+            downloads.apply(json!({"rid": 1, "torrents": {
+                (A): {"infohash_v2": v2.to_ascii_uppercase(), "name": "renamed"}
+            }})),
+            Changes::default()
+        );
+        assert_eq!(
+            downloads.apply(json!({"rid": 2, "torrents": {(A): {"state": "downloading"}}})),
+            Changes::default()
+        );
+        let snapshot = Snapshot::new(&downloads.torrents);
+        assert!(!snapshot.should_submit(Some(&v2), &mut downloads.submitted));
+        let changes = downloads.apply(json!({
+            "rid": 3, "torrents_removed": [A], "torrents": {(B): {"name": "episode", "state": "uploading"}}
+        }));
+        assert_eq!(changes.missing, [id]);
+        assert!(changes.finished.is_empty());
     }
 
     #[tokio::test]
@@ -438,8 +687,8 @@ mod tests {
         use forrit_config::{Auth, DownloaderConfig, DownloaderType, QbittorrentConfig, RenameConfig};
         use forrit_core::model::{Download, EntryBase, PartialEntry};
 
-        use super::{DownloadManager, DownloadState, Job, QbitActor, State};
-        use crate::db::Storage;
+        use super::{DownloadManager, DownloadState, Jobs, QbitActor, State};
+        use crate::{db::Storage, downloader::Job};
 
         let url = std::env::var("FORRIT_TEST_MONGODB_URL").unwrap();
         let client = mongodb::Client::with_uri_str(url).await.unwrap();
@@ -462,84 +711,121 @@ mod tests {
                 ty: DownloaderType::Qbittorrent(config.clone()),
             }),
         };
-        let entry = manager
-            .entry
-            .insert(PartialEntry {
-                base: EntryBase {
-                    sourcer: "test".into(),
-                    guid: "missing".into(),
-                    title: "missing".into(),
-                    description: None,
-                    torrent: Url::parse("http://127.0.0.1/torrent").unwrap(),
-                    info_hash: "hash-missing".into(),
-                    torrent_name: "missing".into(),
-                    size: 1,
-                    mime_type: "application/x-bittorrent".into(),
-                    pub_date: None,
-                    link: None,
-                    group: None,
-                    elements: Default::default(),
-                },
-                meta_title: None,
-                meta_id: None,
-            })
-            .await
-            .unwrap();
-        let new_job = |name: &str| Job {
-            name: name.into(),
-            state: DownloadState::Downloading,
+        let entry = |hash: &str| PartialEntry {
+            base: EntryBase {
+                sourcer: "test".into(),
+                guid: hash.into(),
+                title: "episode".into(),
+                description: None,
+                torrent: Url::parse(&format!("http://127.0.0.1/{hash}.torrent")).unwrap(),
+                info_hash: hash.into(),
+                torrent_name: "episode".into(),
+                size: 1,
+                mime_type: "application/x-bittorrent".into(),
+                pub_date: None,
+                link: None,
+                group: None,
+                elements: Default::default(),
+            },
+            meta_title: None,
+            meta_id: None,
+        };
+        let a = manager.entry.insert(entry(A)).await.unwrap();
+        let b = manager.entry.insert(entry(B)).await.unwrap();
+        let c = manager.entry.insert(entry(C)).await.unwrap();
+        let new_job = |entry_id, state| Job {
+            name: "episode".into(),
+            state,
             download: Download {
-                entry_id: entry.id,
+                entry_id,
                 meta_id: None,
                 subscription_id: None,
                 directory_override: None,
             },
         };
-        let missing = manager.jobs.insert(new_job("missing")).await.unwrap();
-        let finished = manager.jobs.insert(new_job("finished")).await.unwrap();
+        let active = |entry_id| manager.jobs.insert(new_job(entry_id, DownloadState::Downloading));
+        let present = active(a.id).await.unwrap();
+        let duplicate = active(a.id).await.unwrap();
+        let missing = active(b.id).await.unwrap();
+        let also_missing = active(b.id).await.unwrap();
+        let cancelled = active(b.id).await.unwrap();
+        let orphan = active(ObjectId::new()).await.unwrap();
+        let pending = manager
+            .jobs
+            .insert(new_job(a.id, DownloadState::Pending))
+            .await
+            .unwrap();
         let actor = QbitActor::new(Arc::new(config), manager);
         let mut state = State {
-            check_id: 3,
-            qb_torrents: HashMap::from([("hash-missing".into(), "missing".into())]),
-            downloading: HashMap::from([
-                ("missing".into(), ActiveDownload::new(missing.id)),
-                ("finished".into(), ActiveDownload::new(finished.id)),
-            ]),
+            check_id: 0,
+            downloads: Downloads::default(),
             savepath: "/downloads".into(),
             rename_job: None,
             check_job: tokio::spawn(std::future::pending()),
         };
         let server = tokio::spawn(async move {
             respond(&listener, "200 OK", Some("Set-Cookie: SID=test"), "Ok.").await;
-            let snapshot = respond(
-                &listener,
-                "200 OK",
-                None,
-                r#"{"rid":17,"full_update":true,"torrents":{"hash-finished":{"name":"finished","state":"uploading"}}}"#,
-            )
-            .await;
+            let data = json!({"rid": 3, "full_update": true, "torrents": {
+                (A): {"name": "renamed", "state": "downloading"}
+            }});
+            let snapshot = respond(&listener, "200 OK", None, &data.to_string()).await;
+            assert!(snapshot.starts_with("GET /api/v2/sync/maindata?rid=0 "));
+            let add = respond(&listener, "200 OK", None, "Ok.").await;
+            assert!(add.starts_with("POST /api/v2/torrents/add "));
+            let data = json!({"rid": 17, "full_update": true, "torrents": {
+                (A): {"name": "renamed", "state": "downloading"},
+                (C): {"name": "episode", "state": "error"}
+            }});
+            let snapshot = respond(&listener, "200 OK", None, &data.to_string()).await;
             assert!(snapshot.starts_with("GET /api/v2/sync/maindata?rid=3 "));
             let add = respond(&listener, "200 OK", None, "Ok.").await;
             assert!(add.starts_with("POST /api/v2/torrents/add "));
-            let delta = respond(&listener, "200 OK", None,
-                r#"{"rid":18,"torrents_removed":["hash-finished"],"torrents":{"hash-missing":{"name":"missing","state":"downloading"}}}"#).await;
+            let data = json!({"rid": 18, "torrents_removed": [C], "torrents": {
+                (A): {"state": "uploading"}, (B): {"name": "also renamed", "state": "downloading"}
+            }});
+            let delta = respond(&listener, "200 OK", None, &data.to_string()).await;
             assert!(delta.starts_with("GET /api/v2/sync/maindata?rid=17 "));
+            let data = json!({"rid": 19, "torrents": {(B): {"state": "stoppedUP"}}});
+            let delta = respond(&listener, "200 OK", None, &data.to_string()).await;
+            assert!(delta.starts_with("GET /api/v2/sync/maindata?rid=18 "));
         });
-
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let fresh = tokio::time::timeout(Duration::from_secs(10), async {
+            actor.load_jobs(Jobs::Startup, &mut state).await.unwrap();
+            actor
+                .manager
+                .update_state(&[cancelled.id], DownloadState::Cancelled)
+                .await
+                .unwrap();
+            let fresh = actor
+                .manager
+                .jobs
+                .insert(new_job(c.id, DownloadState::Pending))
+                .await
+                .unwrap();
+            actor.load_jobs(Jobs::New(fresh.id), &mut state).await.unwrap();
+            actor.check(&mut state).await.unwrap();
             actor.check(&mut state).await.unwrap();
             actor.check(&mut state).await.unwrap();
             server.await.unwrap();
+            fresh
         })
         .await
         .unwrap();
+        for id in [present.id, duplicate.id, pending.id, missing.id, also_missing.id] {
+            assert_eq!(
+                actor.manager.jobs.get_one(id).await.unwrap().unwrap().state,
+                DownloadState::Finished
+            );
+        }
+        for id in [orphan.id, fresh.id] {
+            assert_eq!(
+                actor.manager.jobs.get_one(id).await.unwrap().unwrap().state,
+                DownloadState::Failed
+            );
+        }
         assert_eq!(
-            actor.load_job(missing.id).await.unwrap().unwrap().state,
-            DownloadState::Downloading
-        );
-        assert_eq!(
-            actor.load_job(finished.id).await.unwrap().unwrap().state,
-            DownloadState::Finished
+            actor.manager.jobs.get_one(cancelled.id).await.unwrap().unwrap().state,
+            DownloadState::Cancelled
         );
         state.check_job.abort();
         db.drop().await.unwrap();

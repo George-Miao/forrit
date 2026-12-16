@@ -7,15 +7,13 @@ use std::sync::Arc;
 use backon::Retryable;
 use camino::Utf8PathBuf;
 use forrit_config::{Config, DownloaderConfig, DownloaderType};
-use forrit_core::model::{DownloadState, Job, PartialEntry, WithId};
+use forrit_core::model::{DownloadState, Job, WithId};
 use futures::TryStreamExt;
-use mongodb::{
-    bson::{doc, oid::ObjectId},
-    results::UpdateResult,
-};
+use mongodb::bson::{doc, oid::ObjectId};
 use ractor::{Actor, ActorCell};
-use tap::Pipe;
+use serde::Deserialize;
 use tracing::warn;
+use url::Url;
 
 use crate::{
     db::{Collections, MongoResult, Storage, impl_resource},
@@ -44,11 +42,47 @@ impl Storage<Job> {
     }
 }
 
+enum Jobs {
+    Startup,
+    New(ObjectId),
+    Missing(Vec<ObjectId>),
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadEntry {
+    title: String,
+    torrent: Url,
+    info_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StoredJob {
+    #[serde(flatten)]
+    download: Job,
+
+    entry: Option<DownloadEntry>,
+}
+
+impl DownloadEntry {
+    async fn prepare(self, download: &Job) -> Prepared {
+        let meta = try { resolver::get_one(download.meta_id?).await? };
+        let path = if let Some(meta) = &meta {
+            download.get_path(meta)
+        } else {
+            self.title.as_str().into()
+        };
+
+        Prepared {
+            torrent: self.torrent,
+            path,
+        }
+    }
+}
+
 /// A prepared download job
 #[derive(Debug)]
 pub struct Prepared {
-    download: Job,
-    entry: WithId<PartialEntry>,
+    torrent: Url,
     path: Utf8PathBuf,
 }
 
@@ -68,83 +102,67 @@ impl DownloadManager {
         }
     }
 
-    async fn pending_jobs(&self) -> MongoResult<Vec<WithId<Job>>> {
+    async fn load_jobs(&self, jobs: Jobs) -> MongoResult<Vec<WithId<StoredJob>>> {
+        let pending = DownloadState::Pending.to_str();
+        let downloading = DownloadState::Downloading.to_str();
+        let filter = match jobs {
+            Jobs::Startup => doc! { JobIdx::STATE: { "$in": [pending, downloading] } },
+            Jobs::New(id) => doc! { "_id": id, JobIdx::STATE: pending },
+            Jobs::Missing(ids) => doc! { "_id": { "$in": ids }, JobIdx::STATE: downloading },
+        };
+
+        // Load only the entry fields needed by the downloader, including for
+        // jobs that share an entry. Keep orphaned jobs so we can reconcile them
+        // too.
         (|| async {
             self.jobs
                 .get
-                .find(doc! { "state": DownloadState::Pending.to_str() })
+                .aggregate([
+                    doc! { "$match": &filter },
+                    doc! { "$lookup": {
+                        "from": self.entry.get.name(),
+                        "localField": JobIdx::ENTRY_ID,
+                        "foreignField": "_id",
+                        "pipeline": [{ "$project": { "_id": 0, "info_hash": 1, "title": 1, "torrent": 1 } }],
+                        "as": "entry",
+                    } },
+                    doc! { "$unwind": { "path": "$entry", "preserveNullAndEmptyArrays": true } },
+                ])
+                .with_type::<WithId<StoredJob>>()
                 .await?
                 .try_collect()
                 .await
         })
         .retry(retry_backoff())
         .notify(|error, delay| {
-            warn!(%error, ?delay, "Failed to load pending download jobs, retrying");
+            warn!(%error, ?delay, "Failed to load download jobs, retrying");
         })
         .await
     }
 
-    async fn downloading_jobs(&self) -> MongoResult<Vec<WithId<Job>>> {
-        (|| async {
-            self.jobs
-                .get
-                .find(doc! { "state": DownloadState::Downloading.to_str() })
-                .await?
-                .try_collect()
-                .await
-        })
-        .retry(retry_backoff())
-        .notify(|error, delay| {
-            warn!(%error, ?delay, "Failed to load active download jobs, retrying");
-        })
-        .await
-    }
-
-    async fn update_state(&self, job_id: ObjectId, state: DownloadState) -> MongoResult<UpdateResult> {
-        let state = state.to_str().to_owned();
-        (|| {
-            let state = state.clone();
-            async move {
-                self.jobs
-                    .set
-                    .update_one(doc! { "_id": job_id }, doc! {"$set": { "state": state }})
-                    .await
-            }
-        })
-        .retry(retry_backoff())
-        .notify(|error, delay| {
-            warn!(%error, ?delay, %job_id, "Failed to update download state, retrying");
-        })
-        .await
-    }
-
-    async fn prepare(&self, job: Job) -> MongoResult<Option<Prepared>> {
-        let entry = (|| self.entry.get_one(job.entry_id))
-            .retry(retry_backoff())
-            .notify(|error, delay| {
-                warn!(%error, ?delay, entry_id = %job.entry_id, "Failed to load download entry, retrying");
-            })
-            .await?;
-        let Some(entry) = entry else {
-            warn!(job = %job.entry_id, "Entry not found for download job, skip");
-            return Ok(None);
-        };
-        let meta = try { resolver::get_one(job.meta_id?).await? };
-
-        let path = if let Some(meta) = &meta {
-            job.get_path(meta)
-        } else {
-            warn!(meta=?job.meta_id, "Not meta found");
-            entry.base.title.as_str().into()
-        };
-
-        Prepared {
-            download: job,
-            entry,
-            path,
+    async fn update_state(&self, ids: &[ObjectId], state: DownloadState) -> MongoResult<()> {
+        if ids.is_empty() {
+            return Ok(());
         }
-        .pipe(Some)
-        .pipe(Ok)
+
+        (|| async {
+            self.jobs
+                .set
+                .update_many(
+                    doc! {
+                        "_id": { "$in": ids },
+                        JobIdx::STATE: { "$in": [DownloadState::Pending.to_str(), DownloadState::Downloading.to_str()] },
+                    },
+                    doc! { "$set": { JobIdx::STATE: state.to_str() } },
+                )
+                .await
+        })
+        .retry(retry_backoff())
+        .notify(|error, delay| {
+            warn!(%error, ?delay, count = ids.len(), "Failed to update download state, retrying");
+        })
+        .await?;
+        Ok(())
     }
 }
 
