@@ -30,6 +30,23 @@ pub struct State {
     update_job: JoinHandle<()>,
 }
 
+fn prepare_enclosure(enclosure: rss::Enclosure, deny_non_torrent: bool) -> Option<(Url, String)> {
+    if enclosure.mime_type != "application/x-bittorrent" {
+        info!(
+            mime_type = enclosure.mime_type,
+            deny_non_torrent, "Non-torrent enclosure"
+        );
+        if deny_non_torrent {
+            return None;
+        }
+    }
+    let Ok(torrent) = Url::parse(&enclosure.url) else {
+        debug!("Failed to parse torrent URL");
+        return None;
+    };
+    Some((torrent, enclosure.mime_type))
+}
+
 impl RssActor {
     pub(crate) fn new(
         config: Arc<RssConfig>,
@@ -94,12 +111,8 @@ impl RssActor {
         } else {
             None
         };
-        let title = item.title?.to_owned();
-        let closure = item.enclosure?;
-        let Ok(torrent) = Url::parse(&closure.url) else {
-            debug!("Failed to parse torrent URL");
-            return None;
-        };
+        let title = item.title?;
+        let (torrent, mime_type) = prepare_enclosure(item.enclosure?, self.config.deny_non_torrent)?;
 
         if self.entry.contains_release(&guid.value).await.expect("db error") {
             debug!("Entry already exists");
@@ -114,17 +127,6 @@ impl RssActor {
             }
         };
 
-        if closure.mime_type.as_str() != "application/x-bittorrent" {
-            info!(
-                guid = guid.value,
-                mime_type = closure.mime_type.as_str(),
-                "None torrent file found"
-            );
-            if self.config.deny_non_torrent {
-                info!("deny_non_torrent enabled, skipping");
-                return None;
-            }
-        }
         let resolved = crate::resolver::resolve(title.to_owned()).await;
         let pub_date = try { DateTime::parse_from_rfc2822(item.pub_date?.as_str()).ok()? };
         let elements = resolved
@@ -144,7 +146,7 @@ impl RssActor {
             torrent_name: info.name,
             torrent,
             size: info.size,
-            mime_type: closure.mime_type,
+            mime_type,
             group: resolved.group,
             elements,
         };
@@ -228,8 +230,26 @@ mod tests {
     use tokio::{io::AsyncWriteExt, net::TcpListener, sync::oneshot};
     use url::Url;
 
-    use super::RssActor;
+    use super::{RssActor, prepare_enclosure};
     use crate::{db::Storage, search::BsonEntry, sourcer::EntryStorage};
+
+    #[test]
+    fn enclosure_requires_exact_torrent_mime_only_when_configured() {
+        let url = "https://example.org/release.torrent";
+        let enclosure = |mime_type: &str| rss::Enclosure {
+            url: url.to_owned(),
+            length: "0".to_owned(),
+            mime_type: mime_type.to_owned(),
+        };
+
+        for mime in ["video/mp4", "application/x-bittorrent; charset=utf-8"] {
+            assert!(prepare_enclosure(enclosure(mime), true).is_none());
+            let (torrent, mime_type) = prepare_enclosure(enclosure(mime), false).unwrap();
+            assert_eq!(torrent.as_str(), url);
+            assert_eq!(mime_type, mime);
+        }
+        assert!(prepare_enclosure(enclosure("application/x-bittorrent"), true).is_some());
+    }
 
     #[tokio::test]
     async fn transient_request_failure_is_retried() {
