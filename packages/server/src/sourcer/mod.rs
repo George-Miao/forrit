@@ -2,7 +2,10 @@
 //!
 //! Used to fetch updates of subtitle groups from source websites/feeds.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
 use forrit_config::{Config, RssConfig, SourcerType};
 use forrit_core::model::{EntryGroup, ListParam, ListResult, PartialEntry, WithId};
@@ -158,12 +161,21 @@ impl EntryStorage {
     //         .await
     // }
 
-    pub(crate) async fn contains_release(&self, guid: &str) -> MongoResult<bool> {
-        Ok(self
-            .get
-            .find_one(doc! { BsonEntryIdx::GUID: guid, BsonEntryIdx::META_ID: { "$ne": null } })
+    async fn resolved_guids<'a>(&self, guids: impl Iterator<Item = &'a str>) -> MongoResult<HashSet<String>> {
+        #[derive(serde::Deserialize)]
+        struct Resolved {
+            guid: String,
+        }
+
+        let guids = Bson::Array(guids.map(Bson::from).collect());
+        self.get
+            .clone_with_type::<Resolved>()
+            .find(doc! { BsonEntryIdx::GUID: { "$in": guids }, BsonEntryIdx::META_ID: { "$ne": null } })
+            .projection(doc! { "_id": 0, BsonEntryIdx::GUID: 1 })
             .await?
-            .is_some())
+            .map_ok(|release| release.guid)
+            .try_collect()
+            .await
     }
 
     pub(crate) async fn upsert(&self, entry: PartialEntry) -> CrudResult<WithId<PartialEntry>> {
