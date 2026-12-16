@@ -4,7 +4,7 @@ use backon::Retryable;
 use chrono::DateTime;
 use forrit_config::RssConfig;
 use forrit_core::{IntoStream, model::EntryBase};
-use futures::StreamExt;
+use futures::{Stream, StreamExt, TryStreamExt};
 use ractor::{Actor, ActorProcessingErr, ActorRef, concurrency::JoinHandle};
 use reqwest::Client;
 use tap::Pipe;
@@ -12,10 +12,24 @@ use tracing::{debug, info, instrument, warn};
 use url::Url;
 
 use crate::{
+    db::{CrudError, CrudResult},
     dispatcher::new_entry,
     sourcer::{EntryStorage, PartialEntry, SourcerMessage},
     util::{get_torrent_info, retry_backoff},
 };
+
+const GUID_BATCH_SIZE: usize = 64;
+const MAX_CONCURRENT_ITEMS: usize = 8;
+
+struct Release {
+    guid: rss::Guid,
+    title: String,
+    link: Option<String>,
+    description: Option<String>,
+    pub_date: Option<String>,
+    torrent: Url,
+    mime_type: String,
+}
 
 #[derive(Clone)]
 pub struct RssActor {
@@ -45,6 +59,43 @@ fn prepare_enclosure(enclosure: rss::Enclosure, deny_non_torrent: bool) -> Optio
         return None;
     };
     Some((torrent, enclosure.mime_type))
+}
+
+fn release_batches(items: impl Iterator<Item = rss::Item>, deny_non_torrent: bool) -> impl Stream<Item = Vec<Release>> {
+    items
+        .filter_map(move |item| {
+            let guid = item.guid?;
+            let title = item.title?;
+            let (torrent, mime_type) = prepare_enclosure(item.enclosure?, deny_non_torrent)?;
+            Some(Release {
+                guid,
+                title,
+                link: item.link,
+                description: item.description,
+                pub_date: item.pub_date,
+                torrent,
+                mime_type,
+            })
+        })
+        .into_stream()
+        .chunks(GUID_BATCH_SIZE)
+}
+
+fn pending_releases(
+    entry: &EntryStorage,
+    items: impl Iterator<Item = rss::Item>,
+    deny_non_torrent: bool,
+) -> impl Stream<Item = CrudResult<Release>> {
+    release_batches(items, deny_non_torrent)
+        .then(move |batch| async move {
+            let guids = batch.iter().map(|item| item.guid.value.as_str());
+            let resolved = entry.resolved_guids(guids).await?;
+            let pending = batch
+                .into_iter()
+                .filter(move |item| !resolved.contains(&item.guid.value));
+            Ok::<_, CrudError>(pending.map(Ok).into_stream())
+        })
+        .try_flatten()
 }
 
 impl RssActor {
@@ -79,21 +130,10 @@ impl RssActor {
         let channel = rss::Channel::read_from(&bytes[..])?;
         let feed = format!("{}:{}", self.name, self.config.url);
         let notify = regular && self.notifier.has_baseline(&feed).await?;
-        channel
-            .into_items()
-            .into_iter()
-            .filter_map(prepare_item)
-            .into_stream()
-            .for_each_concurrent(None, |item| async {
-                let Some(partial) = self.handle_item(item).await else {
-                    return;
-                };
-                let partial = self.entry.upsert(partial).await.expect("db error");
-                if partial.meta_id.is_some() {
-                    new_entry(partial, notify);
-                }
-            })
-            .await;
+        let items = channel.into_items().into_iter().filter_map(prepare_item);
+        pending_releases(&self.entry, items, self.config.deny_non_torrent)
+            .try_for_each_concurrent(MAX_CONCURRENT_ITEMS, |item| self.handle_item(item, notify))
+            .await?;
 
         if regular && !notify {
             self.notifier.record_baseline(&feed).await?;
@@ -101,33 +141,24 @@ impl RssActor {
         Ok(())
     }
 
-    #[instrument(skip_all, fields(title = &item.title, guid = item.guid.as_ref().map(|x| &x.value)))]
-    async fn handle_item(&self, item: rss::Item) -> Option<PartialEntry> {
-        let guid = item.guid?;
-        let link = if let Some(link) = item.link {
-            link.parse().ok()
-        } else if guid.permalink {
-            guid.value.parse().ok()
-        } else {
-            None
-        };
-        let title = item.title?;
-        let (torrent, mime_type) = prepare_enclosure(item.enclosure?, self.config.deny_non_torrent)?;
-
-        if self.entry.contains_release(&guid.value).await.expect("db error") {
-            debug!("Entry already exists");
-            return None;
-        }
-
-        let info = match get_torrent_info(torrent.as_str()).await {
+    #[instrument(skip_all, fields(title = item.title, guid = item.guid.value))]
+    async fn handle_item(&self, item: Release, notify: bool) -> CrudResult<()> {
+        let info = match get_torrent_info(item.torrent.as_str()).await {
             Ok(info) => info,
             Err(error) => {
                 debug!(%error, "Failed to get torrent info");
-                return None;
+                return Ok(());
             }
         };
 
-        let resolved = crate::resolver::resolve(title.to_owned()).await;
+        let link = if let Some(link) = item.link {
+            link.parse().ok()
+        } else if item.guid.permalink {
+            item.guid.value.parse().ok()
+        } else {
+            None
+        };
+        let resolved = crate::resolver::resolve(item.title.clone()).await;
         let pub_date = try { DateTime::parse_from_rfc2822(item.pub_date?.as_str()).ok()? };
         let elements = resolved
             .elements
@@ -137,16 +168,16 @@ impl RssActor {
 
         let base = EntryBase {
             sourcer: self.name.clone(),
-            guid: guid.value,
+            guid: item.guid.value,
             link,
             description: item.description,
-            title,
+            title: item.title,
             pub_date,
             info_hash: info.info_hash,
             torrent_name: info.name,
-            torrent,
+            torrent: item.torrent,
             size: info.size,
-            mime_type,
+            mime_type: item.mime_type,
             group: resolved.group,
             elements,
         };
@@ -157,11 +188,18 @@ impl RssActor {
             (None, None)
         };
 
-        Some(PartialEntry {
-            base,
-            meta_title,
-            meta_id,
-        })
+        let partial = self
+            .entry
+            .upsert(PartialEntry {
+                base,
+                meta_title,
+                meta_id,
+            })
+            .await?;
+        if partial.meta_id.is_some() {
+            new_entry(partial, notify);
+        }
+        Ok(())
     }
 }
 
@@ -224,14 +262,83 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use forrit_config::RssConfig;
-    use mongodb::Client as MongoClient;
+    use futures::{StreamExt, TryStreamExt};
+    use mongodb::{
+        Client as MongoClient,
+        bson::{Document, doc, oid::ObjectId},
+    };
     use ractor::Actor;
     use reqwest::Client;
     use tokio::{io::AsyncWriteExt, net::TcpListener, sync::oneshot};
     use url::Url;
 
-    use super::{RssActor, prepare_enclosure};
+    use super::{GUID_BATCH_SIZE, RssActor, pending_releases, prepare_enclosure, release_batches};
     use crate::{db::Storage, search::BsonEntry, sourcer::EntryStorage};
+
+    fn item(guid: &str) -> rss::Item {
+        let mut item = rss::Item::default();
+        item.set_guid(rss::Guid {
+            value: guid.to_owned(),
+            permalink: false,
+        });
+        item.set_title("episode".to_owned());
+        item.set_enclosure(rss::Enclosure {
+            url: "https://example.org/release.torrent".to_owned(),
+            length: "0".to_owned(),
+            mime_type: "application/x-bittorrent".to_owned(),
+        });
+        item
+    }
+
+    #[tokio::test]
+    async fn batches_only_valid_releases_and_keeps_the_partial_tail() {
+        let mut no_guid = item("no-guid");
+        no_guid.guid = None;
+        let mut no_title = item("no-title");
+        no_title.title = None;
+        let mut non_torrent = item("video");
+        non_torrent.enclosure.as_mut().unwrap().mime_type = "video/mp4".into();
+        let mut invalid = item("invalid");
+        invalid.enclosure.as_mut().unwrap().url = "invalid URL".into();
+        let rejected = [no_guid, no_title, non_torrent, invalid];
+        assert!(release_batches(rejected.into_iter(), true).next().await.is_none());
+
+        let items = (0..GUID_BATCH_SIZE).map(|i| item(&i.to_string())).chain([item("tail")]);
+        let mut batches = release_batches(items, true);
+        assert_eq!(batches.next().await.unwrap().len(), GUID_BATCH_SIZE);
+        let tail = batches.next().await.unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].guid.value, "tail");
+        assert!(batches.next().await.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated MongoDB instance via FORRIT_TEST_MONGODB_URL"]
+    async fn skips_only_resolved_releases_across_batches() {
+        let url = std::env::var("FORRIT_TEST_MONGODB_URL").unwrap();
+        let client = MongoClient::with_uri_str(url).await.unwrap();
+        let collection = client
+            .database("forrit_test")
+            .collection::<Document>(&ObjectId::new().to_hex());
+        let entry = EntryStorage::new(collection.clone_with_type()).await.unwrap();
+        let resolved = (0..=GUID_BATCH_SIZE).map(|i| i.to_string());
+        let rows = resolved
+            .clone()
+            .map(|guid| doc! { "guid": guid, "meta_id": ObjectId::new() })
+            .chain([doc! { "guid": "null", "meta_id": null }, doc! { "guid": "missing" }]);
+        collection.insert_many(rows).await.unwrap();
+
+        let items = resolved
+            .map(|guid| item(&guid))
+            .chain([item("null"), item("missing"), item("new"), item("0")]);
+        let pending = pending_releases(&entry, items, true)
+            .map_ok(|item| item.guid.value)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        collection.drop().await.unwrap();
+        assert_eq!(pending, ["null", "missing", "new"]);
+    }
 
     #[test]
     fn enclosure_requires_exact_torrent_mime_only_when_configured() {
