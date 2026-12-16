@@ -1,8 +1,10 @@
+use std::collections::HashSet;
+
 use forrit_config::Config;
 use forrit_core::model::{
     Download, DownloadState, EntryBase, Job, PartialEntry, SubscribeGroups, Subscription, WithId,
 };
-use futures::{Stream, TryStreamExt, future::ready};
+use futures::{Stream, TryStreamExt, future::ready, stream};
 use mongodb::bson::{doc, oid::ObjectId};
 use ractor::{Actor, ActorCell, ActorProcessingErr};
 use regex::{Regex, RegexSet};
@@ -13,12 +15,14 @@ pub use api::dispatcher_api;
 
 use crate::{
     ACTOR_ERR, RECV_ERR, SEND_ERR,
-    db::{Collections, CrudHandler, Storage},
+    db::{Collections, CrudHandler, MongoResult, Storage},
     downloader::{self, JobIdx},
     resolver::MetaStorage,
     sourcer::{BsonEntryIdx, EntryStorage},
     util::{ActorCellExt, Boom},
 };
+
+const REFRESH_BATCH_SIZE: usize = 64;
 
 fn actor() -> ActorCell {
     ractor::registry::where_is(SubscriptionActor::NAME.to_owned()).expect(ACTOR_ERR)
@@ -94,6 +98,29 @@ struct SubscriptionActor {
     notifier: crate::notifier::Notifier,
 }
 
+/// A failed job permits a retry only when it is the newest job for that entry.
+async fn covered_entries(jobs: &Storage<Job>, ids: impl Iterator<Item = ObjectId>) -> MongoResult<HashSet<ObjectId>> {
+    #[derive(serde::Deserialize)]
+    struct LatestJob {
+        #[serde(rename = "_id")]
+        entry_id: ObjectId,
+        state: DownloadState,
+    }
+
+    jobs.get
+        .aggregate([
+            doc! { "$match": { JobIdx::ENTRY_ID: { "$in": ids.collect::<Vec<_>>() } } },
+            doc! { "$sort": { "_id": -1 } },
+            doc! { "$group": { "_id": "$entry_id", "state": { "$first": "$state" } } },
+        ])
+        .with_type::<LatestJob>()
+        .await?
+        .try_filter(|job| ready(job.state.not_error()))
+        .map_ok(|job| job.entry_id)
+        .try_collect()
+        .await
+}
+
 impl SubscriptionActor {
     pub const NAME: &'static str = "subscription";
 
@@ -137,39 +164,23 @@ impl SubscriptionActor {
         true
     }
 
-    /// Find entries of a given meta_id that are subscribed. By subscribed, we
-    /// mean that the entry is
-    /// 1. wanted by the subscription, and
-    /// 2. has not been downloaded _successfully_ before.
+    /// Filter before looking up jobs so excluded releases never enter a batch.
     async fn find_subscribed<'a>(
         &'a self,
         meta_id: ObjectId,
         sub: &'a Subscription,
-    ) -> impl Stream<Item = Result<WithId<PartialEntry>, ActorProcessingErr>> + 'a {
-        self.entry
-            .get
-            .find(doc! { BsonEntryIdx::META_ID: meta_id })
-            .await
-            .expect("db error")
-            // Only keep entries that are "wanted" by the subscription
+    ) -> MongoResult<impl Stream<Item = MongoResult<WithId<PartialEntry>>> + 'a> {
+        let entries = self.entry.get.find(doc! { BsonEntryIdx::META_ID: meta_id }).await?;
+        Ok(entries
             .try_filter(move |entry| ready(self.sub_wants_entry(sub, entry)))
-            .try_filter(|entry| {
-                let entry_id = entry.id;
-                let job = &self.job;
-                async move {
-                    // Filter out successfully downloaded entries
-                    job.get
-                        .find_one(doc! { JobIdx::ENTRY_ID: entry_id })
-                        .sort(doc! { "_id": -1 })
-                        .await
-                        .expect("db error")
-                        // Check if the most recent download job of entry is successful. If it is, ignore it.
-                        .filter(|x| x.state.not_error())
-                        // Keep if recent job is erroneous or if there is no job
-                        .is_none()
-                }
+            .try_chunks(REFRESH_BATCH_SIZE)
+            .map_err(|error| error.1)
+            .and_then(move |batch| async move {
+                let covered = covered_entries(&self.job, batch.iter().map(|entry| entry.id)).await?;
+                let wanted = batch.into_iter().filter(move |entry| !covered.contains(&entry.id));
+                Ok(stream::iter(wanted.map(Ok)))
             })
-            .map_err(ActorProcessingErr::from)
+            .try_flatten())
     }
 
     async fn refresh_subscription(&self, meta_id: ObjectId) -> Result<(), ActorProcessingErr> {
@@ -184,8 +195,9 @@ impl SubscriptionActor {
             return Ok(());
         };
         self.find_subscribed(meta_id, &sub)
-            .await
-            .try_for_each_concurrent(None, |entry| async {
+            .await?
+            .map_err(ActorProcessingErr::from)
+            .try_for_each_concurrent(REFRESH_BATCH_SIZE, |entry| async {
                 self.download_one(entry, Some(&sub)).await?;
                 Ok(())
             })
@@ -290,9 +302,43 @@ impl Actor for SubscriptionActor {
 
 #[cfg(test)]
 mod tests {
+    use mongodb::{
+        Client,
+        bson::{Document, doc, oid::ObjectId},
+    };
     use regex::RegexSet;
 
-    use super::is_globally_excluded;
+    use super::{Storage, covered_entries, is_globally_excluded};
+
+    #[tokio::test]
+    #[ignore = "requires an isolated MongoDB instance via FORRIT_TEST_MONGODB_URL"]
+    async fn only_the_latest_job_controls_subscription_retries() {
+        let client = Client::with_uri_str(std::env::var("FORRIT_TEST_MONGODB_URL").unwrap())
+            .await
+            .unwrap();
+        let collection = client
+            .database("forrit_test")
+            .collection::<Document>(&ObjectId::new().to_hex());
+        let jobs = Storage::new(collection.clone_with_type()).await.unwrap();
+        let [missing, retry, done, running, cancelled, unrelated] = std::array::from_fn(|_| ObjectId::new());
+        let job = |n, id: ObjectId, state: &str| doc! { "_id": ObjectId::from_bytes([n; 12]), "entry_id": id, "state": state };
+        collection
+            .insert_many([
+                job(4, done, "finished"),
+                job(3, retry, "failed"),
+                job(2, done, "failed"),
+                job(1, retry, "finished"),
+                job(5, running, "downloading"),
+                job(6, cancelled, "cancelled"),
+                job(7, unrelated, "pending"),
+            ])
+            .await
+            .unwrap();
+        let ids = [missing, retry, done, running, cancelled];
+        let covered = covered_entries(&jobs, ids.into_iter()).await.unwrap();
+        assert_eq!(covered, [done, running, cancelled].into());
+        collection.drop().await.unwrap();
+    }
 
     #[test]
     fn applies_global_exclude_filters_to_entry_titles() {
