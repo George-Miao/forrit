@@ -7,13 +7,14 @@ use forrit_core::model::{PartialEntry, WithId};
 use forrit_notify::Outcome;
 use mongodb::{
     Collection, Database, IndexModel,
-    bson::{DateTime, doc, oid::ObjectId},
+    bson::{DateTime, Document, doc, oid::ObjectId},
     options::IndexOptions,
 };
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
 const DAY: i64 = 86_400_000;
+const LEASE: i64 = 120_000;
 const SETTINGS: &str = "notification-settings";
 
 #[derive(Clone)]
@@ -164,6 +165,16 @@ struct Notice {
     cursor: usize,
 }
 
+struct Claim<'a> {
+    notices: &'a Collection<Notice>,
+    notice: Notice,
+    token: ObjectId,
+}
+
+fn lease_deadline() -> Document {
+    doc! { "$add": ["$$NOW", LEASE] }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Delivery {
     destination: String,
@@ -302,22 +313,38 @@ impl Notifier {
         }
     }
 
-    async fn deliver(&self) -> mongodb::error::Result<()> {
-        let now = DateTime::now();
-        let Some(mut notice) = self
+    async fn claim(&self) -> mongodb::error::Result<Option<Claim<'_>>> {
+        let token = ObjectId::new();
+        let notice = self
             .notices
             .find_one_and_update(
-                doc! { "next": { "$lte": now } },
-                doc! { "$set": { "next": DateTime::from_millis(now.timestamp_millis() + 120_000) } },
+                // Bound the index scan, but never reclaim before MongoDB's
+                // lease clock.
+                doc! { "next": { "$lte": DateTime::now() }, "$expr": { "$lte": ["$next", "$$NOW"] } },
+                vec![doc! { "$set": { "claim": token, "next": lease_deadline() } }],
             )
             .sort(doc! { "next": 1 })
-            .await?
-        else {
+            .await?;
+        Ok(notice.map(|notice| Claim {
+            notices: &self.notices,
+            notice,
+            token,
+        }))
+    }
+
+    async fn deliver(&self) -> mongodb::error::Result<()> {
+        let Some(claim) = self.claim().await? else {
             return Ok(());
         };
-        let time = now.timestamp_millis();
-        let settings = self.settings().await?;
+        claim.deliver(&self.settings().await?).await
+    }
+}
+
+impl Claim<'_> {
+    async fn deliver(mut self, settings: &Settings) -> mongodb::error::Result<()> {
         let destinations: HashMap<_, _> = settings.destinations.iter().map(|d| (&d.id, d)).collect();
+        let time = DateTime::now().timestamp_millis();
+        let notice = &mut self.notice;
         for task in &mut notice.tasks {
             if task.state == State::Sending {
                 task.state = State::Uncertain;
@@ -333,13 +360,10 @@ impl Notifier {
             }
         }
         if let Some(index) = notice.choose(time) {
-            let task = &mut notice.tasks[index];
-            if task.since == 0 {
-                task.since = time;
+            if !self.mark_sending(index).await? {
+                return Ok(());
             }
-            task.state = State::Sending;
-            self.save_schedule(&notice, Some(DateTime::from_millis(time + 120_000)))
-                .await?;
+            let notice = &mut self.notice;
             let task = &mut notice.tasks[index];
             let destination = destinations[&task.destination];
             let body = format!("{}\nRelease entry: {}", notice.title, notice.entry_id);
@@ -365,17 +389,46 @@ impl Notifier {
                 }
             };
         }
-        let next = notice.schedule(DateTime::now().timestamp_millis());
-        self.save_schedule(&notice, next.map(DateTime::from_millis)).await
+        self.finish().await
     }
 
-    async fn save_schedule(&self, notice: &Notice, next: Option<DateTime>) -> mongodb::error::Result<()> {
-        self.notices
-            .update_one(doc! { "_id": notice.id }, doc! { "$set": {
-                "next": next, "tasks": mongodb::bson::serialize_to_bson(&notice.tasks)?, "cursor": notice.cursor as i64,
-            }})
+    async fn mark_sending(&mut self, index: usize) -> mongodb::error::Result<bool> {
+        let now = DateTime::now().timestamp_millis();
+        let task = &mut self.notice.tasks[index];
+        if task.since == 0 {
+            task.since = now;
+        }
+        task.state = State::Sending;
+        let owned = self.save_schedule(doc! { "next": lease_deadline() }).await?;
+        // The worker can also be suspended while awaiting the renewal response.
+        Ok(owned && DateTime::now().timestamp_millis() < now + LEASE)
+    }
+
+    async fn finish(mut self) -> mongodb::error::Result<()> {
+        let next = self.notice.schedule(DateTime::now().timestamp_millis());
+        // A late completion belongs to an old claim. Leave the new schedule
+        // alone.
+        self.save_schedule(doc! { "next": next.map(DateTime::from_millis), "claim": "$$REMOVE" })
             .await?;
         Ok(())
+    }
+
+    async fn save_schedule(&self, mut fields: Document) -> mongodb::error::Result<bool> {
+        // A destination ID starting with '$' is data, not a pipeline
+        // expression.
+        fields.insert(
+            "tasks",
+            doc! { "$literal": mongodb::bson::serialize_to_bson(&self.notice.tasks)? },
+        );
+        fields.insert("cursor", self.notice.cursor as i64);
+        let result = self
+            .notices
+            .update_one(
+                doc! { "_id": self.notice.id, "claim": self.token, "$expr": { "$gt": ["$next", "$$NOW"] } },
+                vec![doc! { "$set": fields }],
+            )
+            .await?;
+        Ok(result.matched_count == 1)
     }
 }
 
@@ -434,6 +487,88 @@ mod tests {
         notice.tasks[0].state = State::Uncertain;
         assert_eq!(notice.choose(1), Some(2));
         assert!(notice.tasks[1].state == State::Cancelled);
+    }
+
+    fn webhook(id: &str) -> Destination {
+        Destination {
+            id: id.into(),
+            kind: "webhook".into(),
+            endpoint: "http://127.0.0.1:1".into(),
+            target: String::new(),
+            sender: String::new(),
+            credential: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated MongoDB instance via FORRIT_TEST_MONGODB_URL"]
+    async fn fences_stale_claims_before_send_and_on_completion() {
+        let client = mongodb::Client::with_uri_str(std::env::var("FORRIT_TEST_MONGODB_URL").unwrap())
+            .await
+            .unwrap();
+        let db = client.database(&format!("notifications_test_{}", ObjectId::new()));
+        let store = Notifier::from_db(&db);
+        let mut pending = notice();
+        pending.created_at = DateTime::now();
+        pending.expires = DateTime::from_millis(pending.created_at.timestamp_millis() + 30 * DAY);
+        let retry = DateTime::from_millis(pending.created_at.timestamp_millis() + DAY / 2);
+        pending.tasks[2].destination = "$always".into();
+        pending.tasks[2].due = retry.timestamp_millis();
+        let mut settings = Settings::default();
+        for task in &mut pending.tasks {
+            let destination = webhook(&task.destination);
+            task.fingerprint = fingerprint(&destination);
+            settings.destinations.push(destination);
+        }
+        let id = pending.id;
+        store.notices.insert_one(pending).await.unwrap();
+        let rows = store.notices.clone_with_type::<Document>();
+        let row = || rows.find_one(doc! { "_id": id });
+        let expire = || {
+            rows.update_one(
+                doc! { "_id": id },
+                doc! { "$set": { "next": DateTime::from_millis(1) } },
+            )
+        };
+
+        let mut expired = store.claim().await.unwrap().unwrap();
+        assert!(store.claim().await.unwrap().is_none());
+        expire().await.unwrap();
+        assert!(!expired.mark_sending(0).await.unwrap());
+
+        // The old worker resumes before sending, while its successor holds a
+        // live lease.
+        let mut old = store.claim().await.unwrap().unwrap();
+        expire().await.unwrap();
+        let mut sender = store.claim().await.unwrap().unwrap();
+        assert_ne!(old.token, sender.token);
+        let before = row().await.unwrap().unwrap();
+        assert!(!old.mark_sending(0).await.unwrap());
+        assert_eq!(row().await.unwrap().unwrap(), before);
+
+        // The sender stalls after persisting Sending. A new worker takes over.
+        assert!(sender.mark_sending(0).await.unwrap());
+        expire().await.unwrap();
+        let recovery = store.claim().await.unwrap().unwrap();
+        assert_ne!(sender.token, recovery.token);
+        assert!(recovery.notice.tasks[0].state == State::Sending);
+        rows.update_one(doc! { "_id": id }, doc! { "$set": { "read": true } })
+            .await
+            .unwrap();
+        let before = row().await.unwrap().unwrap();
+        sender.notice.tasks[0].state = State::Sent;
+        sender.finish().await.unwrap();
+        assert_eq!(row().await.unwrap().unwrap(), before);
+
+        recovery.deliver(&settings).await.unwrap();
+        let saved = store.notices.find_one(doc! { "_id": id }).await.unwrap().unwrap();
+        assert!(saved.tasks[0].state == State::Uncertain);
+        assert!(saved.tasks[1].state == State::Cancelled);
+        assert_eq!(saved.tasks[2].destination, "$always");
+        assert_eq!(saved.next, Some(retry));
+        assert!(saved.read);
+        assert!(!row().await.unwrap().unwrap().contains_key("claim"));
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]
@@ -495,14 +630,7 @@ mod tests {
         store.record(subscription, &entry).await.unwrap();
         assert_eq!(store.notices.count_documents(doc! {}).await.unwrap(), 2);
 
-        let interrupted = Destination {
-            id: "interrupted".into(),
-            kind: "webhook".into(),
-            endpoint: "http://127.0.0.1:1".into(),
-            target: String::new(),
-            sender: String::new(),
-            credential: String::new(),
-        };
+        let interrupted = webhook("interrupted");
         store
             .settings
             .replace_one(doc! { "_id": SETTINGS }, Settings {
