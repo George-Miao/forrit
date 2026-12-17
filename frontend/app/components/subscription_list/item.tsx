@@ -157,8 +157,12 @@ function SubscriptionSummary({ subscription }: { subscription: Subscription }) {
     subscription.directory ? `目录 ${subscription.directory}` : null,
     subscription.include ? `包含 ${subscription.include}` : null,
     subscription.exclude ? `排除 ${subscription.exclude}` : null,
-    subscription.min_size ? `≥ ${formatBytes(subscription.min_size)}` : null,
-    subscription.max_size ? `≤ ${formatBytes(subscription.max_size)}` : null,
+    typeof subscription.min_size === 'number'
+      ? `≥ ${formatBytes(subscription.min_size)}`
+      : null,
+    typeof subscription.max_size === 'number'
+      ? `≤ ${formatBytes(subscription.max_size)}`
+      : null,
   ].filter(Boolean)
 
   return (

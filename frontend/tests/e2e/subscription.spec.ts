@@ -73,6 +73,39 @@ test('pages subscriptions by season', async ({ page }) => {
   await expect(page.getByRole('heading', { name: '秋季新番' })).toBeVisible()
 })
 
+for (const { name, bounds, labels } of [
+  { name: 'omitted bounds', bounds: {}, labels: [] },
+  {
+    name: 'null bounds',
+    bounds: { min_size: null, max_size: null },
+    labels: [],
+  },
+  { name: 'zero minimum', bounds: { min_size: 0 }, labels: ['≥ 0 B'] },
+  {
+    name: 'zero maximum',
+    bounds: { min_size: null, max_size: 0 },
+    labels: ['≤ 0 B'],
+  },
+  {
+    name: 'positive range',
+    bounds: { min_size: 1024, max_size: 10 * 1024 ** 2 },
+    labels: ['≥ 1.0 KiB', '≤ 10 MiB'],
+  },
+]) {
+  test(`summarizes subscription size limits: ${name}`, async ({ page }) => {
+    await mockSubscriptions(page, [
+      { ...meta, subscription: { groups: meta.subscription.groups, ...bounds } },
+    ])
+    await page.goto('/subscription?year=2026&season=summer')
+
+    const summary = page.getByRole('article')
+    await expect(summary).toBeVisible()
+    await expect(
+      summary.getByText(/^[≥≤]/).filter({ visible: true }),
+    ).toHaveText(labels)
+  })
+}
+
 test('edits a subscription inline', async ({ page }) => {
   await mockSubscriptions(page)
   let requestBody: unknown
